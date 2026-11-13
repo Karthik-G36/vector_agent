@@ -12,8 +12,8 @@ GET /status is kept as a fallback for clients that cannot receive webhooks.
 """
 from __future__ import annotations
 
-import base64
 from pathlib import Path
+from typing import Literal, Optional
 
 import httpx
 from dotenv import load_dotenv
@@ -23,23 +23,13 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from api import security
 from api.job_store import JobStatus, create_job, get_job
 from api.worker import submit_job
 from pipeline.run import PipelineConfig
 
 JOBS_DIR = Path("jobs")
 JOBS_DIR.mkdir(exist_ok=True)
-
-_MIME_TO_EXT: dict[str, str] = {
-    "image/png":  ".png",
-    "image/jpeg": ".jpg",
-    "image/jpg":  ".jpg",
-    "image/webp": ".webp",
-    "image/bmp":  ".bmp",
-    "image/tiff": ".tiff",
-    "image/gif":  ".gif",
-}
-SUPPORTED_EXTENSIONS = set(_MIME_TO_EXT.values()) | {".tif"}
 
 app = FastAPI(
     title="Vector Agent API",
@@ -60,11 +50,16 @@ class VectorizeRequest(BaseModel):
     use_vtracer: bool = False
     use_vtracer_agent: bool = False
     use_esrgan: bool = False
-    esrgan_tile: int = 512
+    esrgan_tile: int = Field(512, ge=0, le=2048)
     remove_bg: bool = False
     use_sam2: bool = False
     call_agent: bool = False
     no_enhance: bool = False
+    engine: Optional[Literal["smart", "inkscape", "vtracer"]] = Field(
+        None, description="Tracing engine; default: smart when Potrace is installed, else inkscape")
+    verify: bool = Field(True, description="Quality checks (and repair loop for the smart engine)")
+    repair_rounds: int = Field(2, ge=0, le=4)
+    vlm_review: bool = Field(False, description="Vision-model review of the result (needs OPENAI_API_KEY)")
 
 
 async def _resolve_image(image: str) -> tuple[bytes, str]:
@@ -73,59 +68,30 @@ async def _resolve_image(image: str) -> tuple[bytes, str]:
 
     Accepts:
       - Base64 data URI : "data:image/png;base64,iVBORw0..."
-      - Image URL       : "https://example.com/logo.png"
+      - Image URL       : "https://example.com/logo.png" (public hosts only)
+
+    The file type is detected from the decoded content, not from the declared
+    MIME type or URL suffix.
     """
-    if image.startswith("data:"):
-        # data:<mime>;base64,<data>
-        try:
-            header, data = image.split(",", 1)
-            mime = header.split(":")[1].split(";")[0].lower()
-        except (ValueError, IndexError):
-            raise HTTPException(status_code=422, detail="Malformed base64 data URI.")
-
-        ext = _MIME_TO_EXT.get(mime)
-        if not ext:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Unsupported image type '{mime}' in data URI. "
-                       f"Supported: {', '.join(sorted(_MIME_TO_EXT))}",
-            )
-        try:
-            img_bytes = base64.b64decode(data)
-        except Exception:
-            raise HTTPException(status_code=422, detail="Invalid base64 data in image field.")
-
-        return img_bytes, ext
-
-    # Treat as URL
     try:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            response = await client.get(image)
-            response.raise_for_status()
+        if image.startswith("data:"):
+            img_bytes = security.decode_data_uri(image)
+        else:
+            img_bytes = await security.fetch_image_bytes(image)
+        ext = security.validate_image_bytes(img_bytes)
+    except security.InputTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
+    except (security.UnsafeURLError, security.InvalidImageError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     except httpx.HTTPStatusError as exc:
         raise HTTPException(
             status_code=422,
-            detail=f"Image URL returned HTTP {exc.response.status_code}: {image}",
+            detail=f"Image URL returned HTTP {exc.response.status_code}.",
         )
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Failed to fetch image URL: {exc}")
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=422, detail=f"Failed to fetch image URL ({type(exc).__name__}).")
 
-    # Determine extension from Content-Type header first, then URL path
-    content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
-    ext = _MIME_TO_EXT.get(content_type)
-    if not ext:
-        url_ext = Path(image.split("?")[0]).suffix.lower()
-        if url_ext in SUPPORTED_EXTENSIONS:
-            ext = url_ext
-
-    if not ext:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Cannot determine image type from URL. "
-                   f"Content-Type was '{content_type}'. Use a direct image URL or a base64 data URI.",
-        )
-
-    return response.content, ext
+    return img_bytes, ext
 
 
 @app.post("/vectorize", status_code=202)
@@ -141,10 +107,17 @@ async def vectorize(background_tasks: BackgroundTasks, req: VectorizeRequest):
           "status": "done" | "failed",
           "svg_url": "/result/{job_id}/image.svg",
           "eps_url": "/result/{job_id}/image.eps",
+          "report_url": "/result/{job_id}/image_report.json",
+          "quality": { "score": 99.7, "summary": "...", "issues": 0 },
           "token_usage": { "total_tokens": 3352, "breakdown": [...] },
           "error": "..."
         }
     """
+    try:
+        await security.resolve_safe(req.callback_url)
+    except security.UnsafeURLError as exc:
+        raise HTTPException(status_code=422, detail=f"callback_url rejected: {exc}")
+
     img_bytes, ext = await _resolve_image(req.image)
 
     job = create_job(req.callback_url)
@@ -167,6 +140,10 @@ async def vectorize(background_tasks: BackgroundTasks, req: VectorizeRequest):
         remove_bg         = req.remove_bg,
         use_sam2          = req.use_sam2,
         no_enhance        = req.no_enhance,
+        engine            = req.engine,
+        verify            = req.verify,
+        repair_rounds     = req.repair_rounds,
+        vlm_review        = req.vlm_review,
     )
 
     background_tasks.add_task(submit_job, job, img_path, out_dir, cfg)
@@ -186,13 +163,14 @@ async def status(job_id: str):
     return {
         "job_id": job.job_id,
         "status": job.status.value,
+        "quality": job.quality,
         "error": job.error,
     }
 
 
 @app.get("/result/{job_id}/{filename}")
 async def result(job_id: str, filename: str):
-    """Download an output file (SVG or EPS) by the URLs provided in the webhook payload."""
+    """Download an output file (SVG, EPS or the JSON quality report) by the URLs in the webhook payload."""
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -204,5 +182,10 @@ async def result(job_id: str, filename: str):
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="File not found")
 
-    media_type = "image/svg+xml" if safe_name.endswith(".svg") else "application/postscript"
+    if safe_name.endswith(".svg"):
+        media_type = "image/svg+xml"
+    elif safe_name.endswith(".json"):
+        media_type = "application/json"
+    else:
+        media_type = "application/postscript"
     return FileResponse(str(file_path), media_type=media_type, filename=safe_name)

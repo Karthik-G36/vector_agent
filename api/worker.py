@@ -33,6 +33,8 @@ def _run_job_sync(job: Job, img_path: Path, out_dir: Path, cfg: PipelineConfig) 
         job.status = JobStatus.DONE
         job.svg_path = result["svg"]
         job.eps_path = result["eps"]
+        job.report_path = result.get("report")
+        job.quality = result.get("quality")
         job.token_usage = tracker.as_dict(token_snapshot)
         tracker.summary()
     except Exception as exc:
@@ -60,6 +62,10 @@ async def submit_job(
         eps_name = Path(job.eps_path).name
         payload["svg_url"] = f"/result/{job.job_id}/{svg_name}"
         payload["eps_url"] = f"/result/{job.job_id}/{eps_name}"
+        if job.report_path:
+            payload["report_url"] = f"/result/{job.job_id}/{Path(job.report_path).name}"
+        if job.quality:
+            payload["quality"] = job.quality
         if job.token_usage:
             payload["token_usage"] = job.token_usage
     else:

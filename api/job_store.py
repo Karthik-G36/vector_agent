@@ -26,6 +26,8 @@ class Job:
     eps_path: Optional[str] = None
     error: Optional[str] = None
     token_usage: Optional[dict] = field(default=None)
+    report_path: Optional[str] = None
+    quality: Optional[dict] = None
 
 
 _jobs: dict[str, Job] = {}

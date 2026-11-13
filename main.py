@@ -5,12 +5,21 @@ Usage: python main.py <image_path> [options]
 
 Accepts: PNG, JPG, JPEG, WEBP, BMP, TIFF, TIF, GIF
 Pipeline:
-  1. Enhance with LANCZOS upscale + UnsharpMask  (or gpt-image-1 when --call-agent)
-  2. Upscale with Real-ESRGAN (--use-realesrgan / USE_REALESRGAN=true)
+  1. Enhance: resize to working size + bilateral filter (or gpt-image-1 when --call-agent)
+  2. Upscale with Real-ESRGAN first (--use-realesrgan / USE_REALESRGAN=true)
   3. Remove background (--remove-bg / REMOVE_BG=true)
-  4. Segment with SAM 2 (--use-sam2 / USE_SAM2=true) → per-region binary masks
-     OR trace whole image (default)
-  5. Convert SVG to EPS via Inkscape
+  4. Analyse: halo-free palette, feature-size upscale (thin strokes, small
+     letter counters), text detection (OCR, optional)
+  5. Trace with an engine (--engine / VECTOR_ENGINE):
+       smart    (default when Potrace is installed) — exact primitives + Potrace per
+                colour layer, small text traced at higher resolution, then a
+                verify-and-repair loop (missing letters, filled holes, OCR checks)
+       inkscape — Inkscape bitmap tracer on the cleaned image
+       vtracer  — vtracer on the cleaned image (--use-vtracer / USE_VTRACER=true)
+     Every engine writes a quality report (<name>_report.json).
+  6. Convert SVG to EPS via Inkscape
+
+Output SVG/EPS keep the input's width/height and transparency.
 
 CLI flags override the matching .env variable for that run.
 """
@@ -39,6 +48,12 @@ def _resolve(arg_value, env_key: str, default: bool = False) -> bool:
 
 
 def main() -> None:
+    # Windows consoles / redirected output may not encode arrows and dashes.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     parser = argparse.ArgumentParser(
         description="Enhance image, then convert to SVG and EPS",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -72,7 +87,27 @@ def main() -> None:
     )
     parser.add_argument(
         "--use-sam2", action=argparse.BooleanOptionalAction, default=None,
-        help="Segment with SAM 2 then compose layered SVG (overrides USE_SAM2 env)",
+        help="Legacy name for layered mode — now runs the smart engine (overrides USE_SAM2 env)",
+    )
+    parser.add_argument(
+        "--engine", choices=["smart", "inkscape", "vtracer"], default=None,
+        help="Tracing engine (overrides VECTOR_ENGINE env and the legacy flags)",
+    )
+    parser.add_argument(
+        "--verify", action=argparse.BooleanOptionalAction, default=None,
+        help="Quality checks + repair loop (overrides VERIFY env, default on)",
+    )
+    parser.add_argument(
+        "--repair-rounds", type=int, default=None,
+        help="Max repair rounds of the smart engine (overrides REPAIR_ROUNDS env, default 2)",
+    )
+    parser.add_argument(
+        "--vlm-review", action=argparse.BooleanOptionalAction, default=None,
+        help="Let a vision model review the result and report located defects (overrides VLM_REVIEW env)",
+    )
+    parser.add_argument(
+        "--feature-scale", action=argparse.BooleanOptionalAction, default=None,
+        help="Upscale further when strokes / letter counters are tiny (overrides FEATURE_SCALE env, default on)",
     )
     args = parser.parse_args()
 
@@ -92,6 +127,12 @@ def main() -> None:
     out_dir = Path(args.output_dir)
     esrgan_tile = args.realesrgan_tile if args.realesrgan_tile is not None else int(os.getenv("REALESRGAN_TILE", "512"))
 
+    # Engine: --engine > legacy CLI flag > VECTOR_ENGINE env > legacy env flags > default.
+    engine = args.engine
+    if engine is None and args.use_vtracer is None and args.use_sam2 is None:
+        engine = os.getenv("VECTOR_ENGINE") or None
+    repair_rounds = args.repair_rounds if args.repair_rounds is not None else int(os.getenv("REPAIR_ROUNDS", "2"))
+
     cfg = PipelineConfig(
         call_agent        = _resolve(args.call_agent,        "CALL_AGENT",        False),
         use_vtracer       = _resolve(args.use_vtracer,       "USE_VTRACER",       False),
@@ -101,9 +142,16 @@ def main() -> None:
         remove_bg         = _resolve(args.remove_bg,         "REMOVE_BG",         False),
         use_sam2          = _resolve(args.use_sam2,          "USE_SAM2",          False),
         no_enhance        = args.no_enhance,
+        engine            = engine,
+        verify            = _resolve(args.verify,            "VERIFY",            True),
+        repair_rounds     = repair_rounds,
+        vlm_review        = _resolve(args.vlm_review,        "VLM_REVIEW",        False),
+        feature_scale     = _resolve(args.feature_scale,     "FEATURE_SCALE",     True),
     )
 
-    run_pipeline(img_path, out_dir, cfg)
+    result = run_pipeline(img_path, out_dir, cfg)
+    if result.get("report"):
+        print(f"\nQuality report: {result['report']}")
 
     from pipeline.token_tracker import tracker
     tracker.summary()

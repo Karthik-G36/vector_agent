@@ -1,27 +1,46 @@
 """
-Enhance and upscale an image for vectorization.
+Prepare a raster for vector tracing.
 
-Two modes (controlled by CALL_AGENT env var):
-  - PIL mode  : LANCZOS upscale + UnsharpMask sharpening (default)
-  - Agent mode: gpt-image-1 resolution enhancement, then PIL upscale
+Default mode (no API calls):
+  1. Colour-manage to sRGB (ICC-aware, CMYK-safe) and keep real transparency.
+  2. Resize to the working resolution: small images are upscaled so curves fit
+     smoothly, very large images are capped (see pipeline.imaging.working_scale).
+     Pillow premultiplies alpha internally when resizing RGBA, so transparent
+     pixels do not bleed dark fringes into the edges.
+  3. Edge-preserving bilateral filter: flattens JPEG blocks and noise inside
+     colour regions while keeping step edges sharp. This replaces the old
+     UnsharpMask (which created halo rings that the tracer turned into extra
+     colour bands) + Gaussian blur (which then smeared those halos).
+  4. Alpha is thresholded to a crisp binary cutout (vectors have no partial
+     coverage).
 
-The upscale factor is computed dynamically so the output PNG never exceeds 20 MB.
+Agent mode (CALL_AGENT=true): gpt-image-1 enhancement first, then the result is
+resized back to the source aspect ratio and run through the same steps 3–4.
+Note: gpt-image-1 is generative and may alter text or shapes.
 """
+from __future__ import annotations
+
 import base64
 import io
 
-from openai import OpenAI
+import cv2
+import numpy as np
+from PIL import Image
+
+from pipeline.imaging import (
+    ALPHA_THRESHOLD,
+    has_transparency,
+    scaled_size,
+    to_srgb,
+    working_scale,
+)
 from pipeline.token_tracker import tracker
-from PIL import Image, ImageCms, ImageFilter
 
-_SHARPEN_RADIUS = 2
-_SHARPEN_PERCENT = 150
-_SHARPEN_THRESHOLD = 3
-
-_MAX_OUTPUT_BYTES = 1 * 1024 * 1024  # 5 MB hard limit
-# Conservative estimate: 3 RGB channels × 50% PNG compression ratio.
-# Logos compress better, so this is a safe upper bound.
-_PNG_BYTES_PER_PIXEL = 1
+# Bilateral filter: d = neighbourhood diameter; sigmaColor = how different two
+# colours may be and still be averaged; sigmaSpace = spatial falloff.
+_BILATERAL_D = 7
+_BILATERAL_SIGMA_COLOR = 35
+_BILATERAL_SIGMA_SPACE = 35
 
 # gpt-image-1 supported output sizes (width x height)
 _GPT_SIZES = [
@@ -41,59 +60,38 @@ _GPT_PROMPT = (
     "If enhancement would alter text, preserve original text appearance unchanged. "
     "Only improve clarity, denoising, sharpness, and resolution."
 )
-# _GPT_PROMPT=(
-#     """
-#     ZERO GENERATION. ZERO HALLUCINATION. ZERO INTERPRETATION.
-
-#     This is not a creative task. This is a resampling operation.
-
-#     - Output THE SAME IMAGE. Not a new one. Not a reinterpretation.
-#     - Do NOT redraw ANY character, letter, number, or symbol.
-#     - Do NOT change kerning, font shape, stroke thickness, or baseline.
-#     - Do NOT add, remove, or smooth ANY pixel cluster.
-#     - Preserve compression artifacts, noise, jaggies, and imperfections exactly as is.
-#     - No sharpening. No denoising. No anti-aliasing.
-#     - Simple 4X nearest-neighbor or bicubic upscale ONLY.
-#     - If you cannot do this exactly, say "I cannot complete this request" — do NOT output a modified image.
-
-#     Every character in the original must be pixel-identical in shape (just scaled 4× in each dimension).
-#     """
-# )
 
 
-def _to_srgb(img: Image.Image) -> Image.Image:
-    """
-    Convert image to sRGB, correctly applying any embedded ICC color profile.
+def _smooth_and_finalize(img: Image.Image) -> Image.Image:
+    """Bilateral-filter the colour channels and binarize alpha (if any)."""
+    if img.mode == "RGBA":
+        arr = np.array(img)
+        rgb = np.ascontiguousarray(arr[:, :, :3])
+        alpha = arr[:, :, 3]
+        smoothed = cv2.bilateralFilter(rgb, _BILATERAL_D, _BILATERAL_SIGMA_COLOR, _BILATERAL_SIGMA_SPACE)
+        crisp_alpha = np.where(alpha >= ALPHA_THRESHOLD, 255, 0).astype(np.uint8)
+        return Image.fromarray(np.dstack([smoothed, crisp_alpha]))
 
-    Without this, PIL's plain convert("RGB") strips the ICC profile and
-    leaves the raw channel values unchanged — so colors that look correct
-    under e.g. Adobe RGB (olive green) render differently under assumed-sRGB
-    (neon green).
-
-    Falls back to a plain convert if the profile is absent or unreadable.
-    """
-    icc_bytes = img.info.get("icc_profile")
-
-    if not icc_bytes:
-        # No profile — keep alpha if present, otherwise plain RGB
-        if img.mode in ("RGBA", "LA", "P"):
-            return img.convert("RGBA")
-        return img.convert("RGB")
-
-    try:
-        src_profile  = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
-        srgb_profile = ImageCms.createProfile("sRGB")
-        return ImageCms.profileToProfile(img, src_profile, srgb_profile, outputMode="RGB")
-    except Exception:
-        return img.convert("RGB")
+    arr = np.array(img.convert("RGB"))
+    smoothed = cv2.bilateralFilter(arr, _BILATERAL_D, _BILATERAL_SIGMA_COLOR, _BILATERAL_SIGMA_SPACE)
+    return Image.fromarray(smoothed)
 
 
-def _compute_upscale_factor(w: int, h: int, max_factor: int = 1) -> int:
-    """Return the largest integer factor where the estimated PNG output stays under 20 MB."""
-    for factor in range(max_factor, 0, -1):
-        if w * factor * h * factor * _PNG_BYTES_PER_PIXEL <= _MAX_OUTPUT_BYTES:
-            return factor
-    return 1
+def enhance_image(input_path: str, output_path: str) -> None:
+    """Colour-manage, resize to working resolution, edge-preserving smooth."""
+    with Image.open(input_path) as raw:
+        orig_w, orig_h = raw.size
+        img = to_srgb(raw)
+
+    target_w, target_h = scaled_size(orig_w, orig_h, working_scale(orig_w, orig_h))
+    if (target_w, target_h) != (orig_w, orig_h):
+        img = img.resize((target_w, target_h), Image.LANCZOS)
+
+    result = _smooth_and_finalize(img)
+    result.save(output_path, format="PNG")
+
+    alpha_note = " (alpha preserved)" if result.mode == "RGBA" else ""
+    print(f"      {orig_w}x{orig_h} -> {target_w}x{target_h} (LANCZOS + bilateral){alpha_note}")
 
 
 def _pick_gpt_size(w: int, h: int) -> str:
@@ -102,33 +100,26 @@ def _pick_gpt_size(w: int, h: int) -> str:
     return f"{best[0]}x{best[1]}"
 
 
-def _to_rgb_png_bytes(input_path: str) -> bytes:
-    """Return the image as sRGB PNG bytes suitable for the OpenAI API."""
-    with Image.open(input_path) as img:
-        rgb = _to_srgb(img)
-        buf = io.BytesIO()
-        rgb.save(buf, format="PNG")
-        return buf.getvalue()
-
-
 def enhance_with_agent(input_path: str, output_path: str) -> None:
     """
-    Enhance resolution via gpt-image-1, then apply PIL upscale + sharpen.
-    Preserves aspect ratio by selecting the closest supported gpt-image-1 size.
-    The upscale factor is chosen dynamically to keep output under 20 MB.
+    Enhance via gpt-image-1, then restore the SOURCE aspect ratio and working
+    resolution, re-attach the source alpha, and apply the bilateral filter.
     """
-    with Image.open(input_path) as img:
-        orig_w, orig_h = img.size
+    with Image.open(input_path) as raw:
+        orig_w, orig_h = raw.size
+        source = to_srgb(raw)
 
     size = _pick_gpt_size(orig_w, orig_h)
     print(f"      [gpt-image-1] {orig_w}x{orig_h} -> requesting {size} ...")
 
-    client = OpenAI()
-    png_bytes = _to_rgb_png_bytes(input_path)
+    buf = io.BytesIO()
+    source.save(buf, format="PNG")
 
+    from openai import OpenAI
+    client = OpenAI()
     response = client.images.edit(
         model="gpt-image-1",
-        image=("image.png", png_bytes, "image/png"),
+        image=("image.png", buf.getvalue(), "image/png"),
         prompt=_GPT_PROMPT,
         size=size,
     )
@@ -142,42 +133,19 @@ def enhance_with_agent(input_path: str, output_path: str) -> None:
             completion_tokens=getattr(usage, "output_tokens", 0),
             total_tokens=getattr(usage, "total_tokens", 0),
         )
-    raw = base64.b64decode(response.data[0].b64_json)
-    with Image.open(io.BytesIO(raw)) as gpt_img:
-        gpt_w, gpt_h = gpt_img.size
-        factor = _compute_upscale_factor(gpt_w, gpt_h)
-        target_w = gpt_w * factor
-        target_h = gpt_h * factor
-        upscaled = gpt_img.convert("RGB").resize((target_w, target_h), Image.LANCZOS)
-        sharpened = upscaled.filter(
-            ImageFilter.UnsharpMask(
-                radius=_SHARPEN_RADIUS,
-                percent=_SHARPEN_PERCENT,
-                threshold=_SHARPEN_THRESHOLD,
-            )
-        )
-        sharpened.save(output_path, format="PNG", optimize=False)
 
-    print(f"      [gpt-image-1] done: {orig_w}x{orig_h} -> {target_w}x{target_h} ({factor}x LANCZOS + sharpen)")
+    raw_bytes = base64.b64decode(response.data[0].b64_json)
+    target_w, target_h = scaled_size(orig_w, orig_h, working_scale(orig_w, orig_h))
 
+    with Image.open(io.BytesIO(raw_bytes)) as gpt_img:
+        # gpt-image-1 only returns 3 fixed sizes — resize back to the source
+        # aspect ratio so the output is not stretched.
+        enhanced = gpt_img.convert("RGB").resize((target_w, target_h), Image.LANCZOS)
 
-def enhance_image(input_path: str, output_path: str) -> None:
-    with Image.open(input_path) as img:
-        orig_w, orig_h = img.size
-        img = _to_srgb(img)
+    if has_transparency(source):
+        alpha = source.getchannel("A").resize((target_w, target_h), Image.LANCZOS)
+        enhanced = enhanced.convert("RGBA")
+        enhanced.putalpha(alpha)
 
-        factor = _compute_upscale_factor(orig_w, orig_h)
-        target_w = orig_w * factor
-        target_h = orig_h * factor
-
-        upscaled = img.resize((target_w, target_h), Image.LANCZOS)
-        sharpened = upscaled.filter(
-            ImageFilter.UnsharpMask(
-                radius=_SHARPEN_RADIUS,
-                percent=_SHARPEN_PERCENT,
-                threshold=_SHARPEN_THRESHOLD,
-            )
-        )
-        sharpened.save(output_path, format="PNG", optimize=False)
-
-    print(f"      {orig_w}x{orig_h} -> {target_w}x{target_h} ({factor}x LANCZOS + sharpen)")
+    _smooth_and_finalize(enhanced).save(output_path, format="PNG")
+    print(f"      [gpt-image-1] done: {orig_w}x{orig_h} -> {target_w}x{target_h} (aspect restored + bilateral)")

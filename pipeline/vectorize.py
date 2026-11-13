@@ -2,11 +2,15 @@
 Convert PNG → SVG and SVG → EPS using Inkscape.
 
 Pre-processing before trace:
-  - Slight Gaussian blur (0.8 px) to merge gradient banding and reduce noise.
-  - This prevents the trace from picking up micro color variations as separate
-    path layers (which cause concentric rings, rough edges, and speckle artifacts).
+  - Noise/JPEG-block smoothing happens in the enhance step (edge-preserving
+    bilateral filter). No blur here: blurring smears edges into intermediate
+    colours that the tracer turns into concentric ring layers.
+  - Flat-colour art arrives palette-snapped (pipeline.palette) and is traced
+    with one scan per colour and Inkscape's own smoothing off; other images
+    are quantized to 16 colours here.
+  - Transparent pixels are composited onto white for Inkscape (which cannot
+    trace alpha); the caller clips the result back to the alpha mask.
 """
-import base64
 import os
 import re
 import shutil
@@ -14,7 +18,11 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageFilter
+from PIL import Image
+
+
+class VectorizationError(RuntimeError):
+    """Raised when a tracer produces no usable vector geometry."""
 
 
 # ── Inkscape discovery ─────────────────────────────────────────────────────────
@@ -87,10 +95,6 @@ def _fwd(p: Path) -> str:
 
 # ── PNG pre-processing ────────────────────────────────────────────────────────
 
-# Blur radius before tracing: merges JPEG block noise and gradient banding.
-# 1.2px is enough to smooth compression artifacts without losing edge detail.
-_BLUR_RADIUS = 1.2
-
 # Quantize to flat colors before tracing so Inkscape sees clean palette
 # boundaries instead of JPEG gradients — dramatically reduces path count
 # and eliminates duplicate near-color layers.
@@ -103,15 +107,23 @@ def _image_quantization(img: Image.Image, color_count: int = 8) -> Image.Image:
     return img.quantize(colors=color_count, dither=Image.Dither.NONE).convert("RGB")
 
 
-def _preprocess_for_trace(input_png: str) -> str:
+def _flatten_on_white(img: Image.Image) -> Image.Image:
+    """Composite onto white so transparent pixels don't become black."""
+    if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        canvas = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(canvas, rgba).convert("RGB")
+    return img.convert("RGB")
+
+
+def _preprocess_for_trace(input_png: str, quantize: bool = True) -> str:
     """
-    Apply Gaussian blur (and optional color quantization) before Inkscape tracing.
-    Returns path to a temp file that must be deleted by the caller.
+    Flatten transparency onto white and (optionally) quantize before Inkscape
+    tracing. Returns path to a temp file that must be deleted by the caller.
     """
     with Image.open(input_png) as img:
-        rgb = img.convert("RGB")
-        smoothed = rgb.filter(ImageFilter.GaussianBlur(radius=_BLUR_RADIUS))
-        result = _image_quantization(smoothed, _QUANTIZE_COLORS) if IS_CALL_QUANTIZE else smoothed
+        rgb = _flatten_on_white(img)
+        result = _image_quantization(rgb, _QUANTIZE_COLORS) if (quantize and IS_CALL_QUANTIZE) else rgb
 
     tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False, dir=tempfile.gettempdir())
     result.save(tmp.name, format="PNG")
@@ -133,99 +145,30 @@ def _preprocess_for_trace(input_png: str) -> str:
 # optimize=0.2     — path node reduction
 _TRACE_ARGS = "16,true,true,false,10,1,0.2"
 
-# L-inf distance between two fill colors to treat them as the same layer.
-# Merges near-duplicate layers created by JPEG compression noise.
-_LAYER_MERGE_TOLERANCE = 8
 
-# Minimum character count of a path d= attribute to keep it.
-# Shorter paths are single-point noise specks.
-_MIN_PATH_D_LEN = 30
+def _trace_args(scans: int | None) -> str:
+    if scans is None:
+        return _TRACE_ARGS
+    # Palette-snapped input: exactly `scans` colours, and smooth=false — Inkscape's
+    # pre-trace blur would re-create the in-between halo colours we removed.
+    # Specks are already removed by the palette step, so only drop sub-dot
+    # noise here (a full stop in small text is ~9 px at working size).
+    args = _TRACE_ARGS.split(",")
+    args[0], args[1], args[4] = str(max(2, min(int(scans), 64))), "false", "4"
+    return ",".join(args)
 
-
-def _svg_color_to_rgb(hex_color: str) -> tuple:
-    h = hex_color.lstrip("#")
-    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
-
-
-def _rgb_distance(c1: tuple, c2: tuple) -> int:
-    return max(abs(a - b) for a, b in zip(c1, c2))
-
-
-def _cleanup_traced_svg(svg_path: Path) -> None:
-    """
-    Post-process Inkscape-traced SVG:
-      1. Drop noise paths (d= too short to be a real shape).
-      2. Merge near-duplicate color layers (within _LAYER_MERGE_TOLERANCE).
-    """
-    text = svg_path.read_text(encoding="utf-8")
-
-    # Parse layers: list of (fill_hex, [path_elements])
-    layer_pat = re.compile(
-        r'<g\b[^>]+\bid="layer_\d+"[^>]+\bfill="(#[0-9a-fA-F]{6})"[^>]*>(.*?)</g>',
-        re.DOTALL,
-    )
-    path_pat = re.compile(r'<path\b[^>]*/>', re.DOTALL)
-    d_pat = re.compile(r'\bd="([^"]*)"')
-
-    layers: list[tuple[tuple, list[str]]] = []
-    for m in layer_pat.finditer(text):
-        fill_hex = m.group(1)
-        body = m.group(2)
-        color = _svg_color_to_rgb(fill_hex)
-        paths = path_pat.findall(body)
-        # Drop noise specks
-        kept = [p for p in paths if (dm := d_pat.search(p)) and len(dm.group(1).strip()) >= _MIN_PATH_D_LEN]
-        if kept:
-            layers.append((color, kept))
-
-    if not layers:
-        return  # nothing to rewrite
-
-    # Merge near-duplicate color layers (keep first occurrence's color)
-    merged: list[tuple[tuple, list[str]]] = []
-    for color, paths in layers:
-        for mc, mp in merged:
-            if _rgb_distance(color, mc) <= _LAYER_MERGE_TOLERANCE:
-                mp.extend(paths)
-                break
-        else:
-            merged.append((color, list(paths)))
-
-    # Rebuild SVG header (preserve original width/height/viewBox)
-    vb  = re.search(r'viewBox="([^"]*)"', text)
-    w   = re.search(r'<svg\b[^>]+\bwidth="([^"]*)"', text)
-    h   = re.search(r'<svg\b[^>]+\bheight="([^"]*)"', text)
-    viewbox = vb.group(1) if vb else "0 0 100 100"
-    width   = w.group(1)  if w  else "100"
-    height  = h.group(1)  if h  else "100"
-
-    lines = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="{viewbox}">',
-    ]
-    total_paths = 0
-    for i, (color, paths) in enumerate(merged):
-        fill = "#{:02x}{:02x}{:02x}".format(*color)
-        lines.append(f'  <g id="layer_{i}" fill="{fill}" stroke="none">')
-        for p in paths:
-            lines.append(f"    {p}")
-            total_paths += 1
-        lines.append("  </g>")
-    lines.append("</svg>")
-
-    svg_path.write_text("\n".join(lines), encoding="utf-8")
-    print(f"      [cleanup] {len(merged)} layers, {total_paths} paths (merged {len(layers)-len(merged)} duplicate layers)")
-
-
-def png_to_svg(input_png: str, output_svg: str) -> None:
+def png_to_svg(input_png: str, output_svg: str, scans: int | None = None) -> None:
     """
     Vectorize a PNG to SVG using Inkscape's bitmap tracer.
 
-    Pre-processes with a slight Gaussian blur to suppress gradient banding and
-    compression noise before tracing. Post-processes to remove noise paths and
-    merge near-duplicate color layers.
+    Flattens transparency onto white before tracing. With `scans` the input is
+    expected to be palette-snapped already (pipeline.palette) and is traced
+    with exactly that many colour scans; without it the image is quantized to
+    _QUANTIZE_COLORS first. Raises VectorizationError if the trace yields no
+    vector paths — the old behaviour of embedding the bitmap in an SVG wrapper
+    produced a fake "vector".
     """
-    inp_preprocessed = _preprocess_for_trace(input_png)
+    inp_preprocessed = _preprocess_for_trace(input_png, quantize=scans is None)
     inp = Path(inp_preprocessed).resolve()
     out = Path(output_svg).resolve()
 
@@ -233,7 +176,7 @@ def png_to_svg(input_png: str, output_svg: str) -> None:
         actions = ";".join([
             f"file-open:{_fwd(inp)}",
             "select-all",
-            f"object-trace:{_TRACE_ARGS}",
+            f"object-trace:{_trace_args(scans)}",
             f"export-filename:{_fwd(out)}",
             "export-type:svg",
             "export-do",
@@ -243,14 +186,13 @@ def png_to_svg(input_png: str, output_svg: str) -> None:
 
         if out.exists() and _has_paths(out):
             _strip_raster_images(out)
-            _cleanup_traced_svg(out)
             return
 
-        # Fallback: embed original PNG as base64 in SVG
-        print("      [SVG] Inkscape trace produced no paths — embedding PNG as SVG image")
-        if result.stderr.strip():
-            print(f"      [SVG] Inkscape stderr: {result.stderr.strip()[:200]}")
-        _embed_png_in_svg(input_png, output_svg)
+        detail = result.stderr.strip()[:300] if result.stderr else ""
+        raise VectorizationError(
+            "Inkscape trace produced no vector paths"
+            + (f" (exit {result.returncode}): {detail}" if detail else ".")
+        )
 
     finally:
         try:
@@ -272,26 +214,6 @@ def _strip_raster_images(svg_path: Path) -> None:
     svg_path.write_text(text, encoding="utf-8")
 
 
-def _embed_png_in_svg(input_png: str, output_svg: str) -> None:
-    """Embed PNG as base64-encoded image element inside an SVG wrapper."""
-    with Image.open(input_png) as img:
-        w, h = img.size
-
-    with open(input_png, "rb") as f:
-        b64 = base64.b64encode(f.read()).decode("ascii")
-
-    svg = (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        f'<svg xmlns="http://www.w3.org/2000/svg" '
-        f'xmlns:xlink="http://www.w3.org/1999/xlink" '
-        f'width="{w}" height="{h}" viewBox="0 0 {w} {h}">\n'
-        f'  <image x="0" y="0" width="{w}" height="{h}" '
-        f'xlink:href="data:image/png;base64,{b64}"/>\n'
-        "</svg>\n"
-    )
-    Path(output_svg).write_text(svg, encoding="utf-8")
-
-
 # ── Binary mask → SVG ────────────────────────────────────────────────────────
 # Masks on disk: black(0)=segment, white(255)=background (inverted from SAM 2).
 # Potrace traces dark regions — correct for our format.
@@ -310,7 +232,12 @@ def _clean_potrace_svg(svg_path: Path) -> None:
     svg_path.write_text(text, encoding="utf-8")
 
 
-def _trace_with_potrace(mask_png: str, output_svg: str) -> None:
+POTRACE_TURDSIZE = 4      # specks are already removed by pipeline.palette
+POTRACE_ALPHAMAX = 1.0    # corner threshold (0 = all corners sharp, 1.33 = no corners)
+POTRACE_OPTTOLERANCE = 0.2
+
+
+def _trace_with_potrace(mask_png: str, output_svg: str, turdsize: int = POTRACE_TURDSIZE) -> None:
     # Potrace on Windows only accepts PNM/BMP — convert PNG to BMP first.
     bmp_path = Path(mask_png).with_suffix(".bmp")
     try:
@@ -322,9 +249,9 @@ def _trace_with_potrace(mask_png: str, output_svg: str) -> None:
                 _potrace_exe(),
                 str(bmp_path),
                 "--svg",
-                "--turdsize", "10",
-                "--alphamax", "1.0",
-                "--opttolerance", "0.2",
+                "--turdsize", str(int(turdsize)),
+                "--alphamax", str(POTRACE_ALPHAMAX),
+                "--opttolerance", str(POTRACE_OPTTOLERANCE),
                 "-o", output_svg,
             ],
             capture_output=True,
@@ -392,18 +319,46 @@ def _trace_with_opencv(mask_png: str, output_svg: str) -> None:
     Path(output_svg).write_text(svg, encoding="utf-8")
 
 
-def trace_mask_to_svg(mask_png: str, output_svg: str) -> None:
+def trace_mask_to_svg(mask_png: str, output_svg: str, turdsize: int = POTRACE_TURDSIZE,
+                      quiet: bool = False) -> None:
     """
     Trace a binary mask (black=segment, white=background) to SVG.
     Uses Potrace if on PATH (fast, smooth Bezier curves).
     Falls back to OpenCV contour tracing (polygon paths, no external binary needed).
     """
     if _potrace_exe():
-        _trace_with_potrace(mask_png, output_svg)
-        print(f"      [potrace] traced {Path(mask_png).name}")
+        _trace_with_potrace(mask_png, output_svg, turdsize)
+        if not quiet:
+            print(f"      [potrace] traced {Path(mask_png).name}")
     else:
         _trace_with_opencv(mask_png, output_svg)
-        print(f"      [opencv]  traced {Path(mask_png).name}")
+        if not quiet:
+            print(f"      [opencv]  traced {Path(mask_png).name}")
+
+
+def trace_mask_array(mask, turdsize: int = POTRACE_TURDSIZE) -> list[tuple[str | None, list[str]]]:
+    """
+    Trace a boolean mask (True = shape) and return path groups
+    [(transform_or_None, [d, ...]), ...] in the mask's pixel coordinates.
+    """
+    import numpy as np
+    from pipeline.svg_utils import read_path_groups
+
+    if not np.asarray(mask).any():
+        return []
+    with tempfile.TemporaryDirectory() as tmp:
+        png = Path(tmp) / "mask.png"
+        svg = Path(tmp) / "mask.svg"
+        Image.fromarray(np.where(mask, 0, 255).astype(np.uint8)).save(png)
+        try:
+            trace_mask_to_svg(str(png), str(svg), turdsize=turdsize, quiet=True)
+        except RuntimeError:
+            return []   # nothing traceable (all specks)
+        return read_path_groups(svg.read_text(encoding="utf-8"))
+
+
+def potrace_available() -> bool:
+    return _potrace_exe() is not None
 
 
 # ── SVG → EPS ─────────────────────────────────────────────────────────────────

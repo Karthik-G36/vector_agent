@@ -1,28 +1,32 @@
 """Compose per-region traced SVGs into a single layered SVG.
 
-Stage 7 — Vector Layer Assembly:
-  - Assigns each path its dominant color (from Stage 6 k-means).
-  - Stacks layers largest-first (background first, foreground last).
-  - Merges same-color regions into one named <g> layer.
-  - Applies Ramer-Douglas-Peucker (RDP) simplification to reduce
-    redundant anchor points (epsilon=0.5).
-  - Warns if total path count exceeds 1000 (5000 = definitely too many).
-  - Drops noise paths (d= too short to be a meaningful shape).
+Vector Layer Assembly:
+  - Each region keeps the transform its tracer wrote. Potrace wraps paths in
+    translate(0,H) scale(0.1,-0.1); dropping it (the old behaviour) placed every
+    shape 10x too large and upside down, mostly off-canvas.
+  - Each region becomes ONE compound <path> with fill-rule="evenodd", so holes
+    (letter counters in O, A, B, e) stay open no matter whether the tracer
+    emitted them as sub-paths (Potrace) or separate contours (OpenCV).
+  - Consecutive regions with similar colours share one <g> layer (never
+    non-adjacent ones — that would change the paint order).
+  - Layers are painted in the given order (segment.py: largest first, with
+    stacked masks). The first layer is painted as a full background <rect>
+    only when the source is opaque; for transparent sources
+    it is traced like every other layer so transparency is preserved.
+  - Ramer-Douglas-Peucker simplification on polygon (M/L/Z) paths.
 """
+from __future__ import annotations
+
 import re
 from pathlib import Path
 
+from pipeline.svg_utils import read_path_groups, svg_viewbox
 
-# Regions whose dominant color is within this L-inf distance are merged into
-# one <g> layer.
+# Consecutive regions whose colours are within this L-inf distance share one
+# <g> layer.
 _COLOR_MERGE_TOLERANCE = 20
 
-# Inline path polygons with fewer than this many characters in their d="" are
-# almost certainly noise specks — skip them when composing.
-_MIN_PATH_D_LEN = 20
-
 # RDP epsilon: higher = more aggressive simplification, fewer anchor points.
-# 0.5px is a good default — preserves shape, cuts redundant nodes.
 _RDP_EPSILON = 0.5
 
 # Warn thresholds for path count.
@@ -37,7 +41,6 @@ def _rdp_simplify(points: list[tuple[float, float]], epsilon: float) -> list[tup
     if len(points) < 3:
         return points
 
-    # Find the point with the maximum distance from the line start→end
     start, end = points[0], points[-1]
     dx = end[0] - start[0]
     dy = end[1] - start[1]
@@ -62,147 +65,113 @@ def _rdp_simplify(points: list[tuple[float, float]], epsilon: float) -> list[tup
     return [start, end]
 
 
-def _parse_path_points(d: str) -> list[tuple[float, float]]:
-    """Extract numeric coordinate pairs from a simple M...L...Z path string."""
+def _simplify_d(d: str, epsilon: float) -> str:
+    """
+    Apply RDP to a single absolute M…L…Z polygon. Paths with curves, relative
+    commands or several sub-paths are returned unchanged.
+    """
+    if re.search(r"[a-zA-Y]", d.replace("M", "", 1).replace("L", "")):
+        return d  # curves, relative commands, or multiple sub-paths
     tokens = re.findall(r"[-+]?\d*\.?\d+", d)
     coords = [float(t) for t in tokens]
-    return [(coords[i], coords[i + 1]) for i in range(0, len(coords) - 1, 2)]
-
-
-def _simplify_path_element(path_el: str, epsilon: float) -> str:
-    """
-    Apply RDP to a <path d="..."/> element.
-    Only simplifies M/L/Z polygon paths (Potrace Bezier paths are left as-is
-    since they contain curve commands c/s which RDP cannot handle).
-    """
-    d_match = re.search(r'\bd="([^"]*)"', path_el)
-    if not d_match:
-        return path_el
-
-    d = d_match.group(1).strip()
-
-    # Skip Bezier paths (contain curve commands)
-    if re.search(r'[cCsStTqQaA]', d):
-        return path_el
-
-    points = _parse_path_points(d)
+    points = [(coords[i], coords[i + 1]) for i in range(0, len(coords) - 1, 2)]
     if len(points) < 3:
-        return path_el
-
+        return d
     simplified = _rdp_simplify(points, epsilon)
     if len(simplified) < 3:
-        return path_el
-
-    new_d = "M " + " L ".join(f"{x:.2f},{y:.2f}" for x, y in simplified) + " Z"
-    return path_el[:d_match.start(1)] + new_d + path_el[d_match.end(1):]
+        return d
+    return "M " + " L ".join(f"{x:.2f},{y:.2f}" for x, y in simplified) + " Z"
 
 
-# ── SVG parsing helpers ───────────────────────────────────────────────────────
-
-def _viewbox_and_dims(svg: str) -> tuple[str, str, str]:
-    vb = re.search(r'viewBox="([^"]*)"', svg)
-    w  = re.search(r'<svg\b[^>]+\bwidth="([^"]*)"', svg)
-    h  = re.search(r'<svg\b[^>]+\bheight="([^"]*)"', svg)
-    return (
-        vb.group(1) if vb else "0 0 100 100",
-        w.group(1)  if w  else "100",
-        h.group(1)  if h  else "100",
-    )
-
-
-def _extract_body(svg: str) -> str:
-    match = re.search(r"<svg\b[^>]*>(.*)</svg>", svg, re.DOTALL)
-    return match.group(1).strip() if match else ""
-
-
-def _extract_paths(body: str) -> list[str]:
-    paths  = re.findall(r'<path\b[^>]*/>', body, re.DOTALL)
-    paths += re.findall(r'<path\b[^>]*>.*?</path>', body, re.DOTALL)
-    return paths
-
-
-def _is_noise(path_element: str) -> bool:
-    m = re.search(r'\bd="([^"]*)"', path_element)
-    return not m or len(m.group(1).strip()) < _MIN_PATH_D_LEN
-
+# ── Grouping ──────────────────────────────────────────────────────────────────
 
 def _color_distance(c1: tuple, c2: tuple) -> int:
     return max(abs(a - b) for a, b in zip(c1, c2))
 
 
 def _group_by_color(segments: list[dict]) -> list[dict]:
-    """Merge segments with similar dominant colors into one layer."""
+    """
+    Merge segments with similar dominant colours into one layer.
+    Each layer holds a list of regions; each region is a list of
+    (transform, [d, ...]) from read_path_groups().
+    """
     groups: list[dict] = []
     for seg in segments:
-        body  = _extract_body(seg["traced_svg"])
+        region = read_path_groups(seg["traced_svg"])
+        if not region:
+            continue
         color = seg["color"]
-        matched = False
-        for g in groups:
-            if _color_distance(color, g["color"]) <= _COLOR_MERGE_TOLERANCE:
-                g["bodies"].append(body)
-                matched = True
-                break
-        if not matched:
-            groups.append({"color": color, "bodies": [body]})
+        # Only merge into the layer directly below: merging into an earlier
+        # layer would move this region under the layers painted in between.
+        if groups and _color_distance(color, groups[-1]["color"]) <= _COLOR_MERGE_TOLERANCE:
+            groups[-1]["regions"].append(region)
+        else:
+            groups.append({"color": color, "regions": [region]})
     return groups
 
 
 # ── Main entry point ─────────────────────────────────────────────────────────
 
-def compose_svg(segments: list[dict], output_path: str) -> None:
+def compose_svg(
+    segments: list[dict],
+    output_path: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    background_rect: bool = True,
+    quiet: bool = False,
+) -> None:
     """
     Build a single layered SVG from per-region traces.
 
     segments: list of {"traced_svg": str, "color": (r, g, b)}
               ordered largest-first so the biggest region renders at the bottom.
-
-    Per Stage 7:
-      - Each layer is a named <g id="layer_N"> with its dominant fill color.
-      - RDP simplification is applied to M/L/Z polygon paths.
-      - Noise paths (tiny speck contours) are dropped.
-      - Path count is reported with a warning if above thresholds.
+    width/height: output size in px (defaults to the traced viewBox size).
+    background_rect: paint the largest layer as a full-canvas rect. Pass False
+              for transparent sources.
     """
     if not segments:
         raise ValueError("compose_svg: no segments provided")
 
-    viewbox, width, height = _viewbox_and_dims(segments[0]["traced_svg"])
+    vb = svg_viewbox(segments[0]["traced_svg"])
+    if vb is None:
+        raise ValueError("compose_svg: cannot determine the traced coordinate system")
+    vb_x, vb_y, vb_w, vb_h = vb
+    out_w = width if width is not None else round(vb_w)
+    out_h = height if height is not None else round(vb_h)
+
     groups = _group_by_color(segments)
-    vb_nums = [float(n) for n in re.findall(r"[-+]?\d*\.?\d+", viewbox)]
-    if len(vb_nums) == 4:
-        bg_x, bg_y, bg_w, bg_h = vb_nums
-    else:
-        bg_x, bg_y, bg_w, bg_h = 0, 0, width, height
+    if not groups:
+        raise ValueError("compose_svg: traced segments contain no paths")
 
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
-        f'<svg xmlns="http://www.w3.org/2000/svg"'
-        f' width="{width}" height="{height}" viewBox="{viewbox}">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" version="1.1"'
+        f' width="{out_w}" height="{out_h}" viewBox="{vb_x:g} {vb_y:g} {vb_w:g} {vb_h:g}">',
     ]
 
     total_paths = 0
     for i, g in enumerate(groups):
         r, g_val, b = g["color"]
         fill = f"#{r:02x}{g_val:02x}{b:02x}"
-        lines.append(f'  <g id="layer_{i}" fill="{fill}" stroke="none">')
-        if i == 0:
-            lines.append(f'    <rect x="{bg_x}" y="{bg_y}" width="{bg_w}" height="{bg_h}"/>')
+        lines.append(f'  <g id="layer_{i}" fill="{fill}" fill-rule="evenodd" stroke="none">')
+        if i == 0 and background_rect:
+            lines.append(f'    <rect x="{vb_x:g}" y="{vb_y:g}" width="{vb_w:g}" height="{vb_h:g}"/>')
             total_paths += 1
-            lines.append("  </g>")
-            continue
-        for body in g["bodies"]:
-            paths = _extract_paths(body)
-            for p in paths:
-                if _is_noise(p):
-                    continue
-                simplified = _simplify_path_element(p, _RDP_EPSILON)
-                lines.append(f"    {simplified}")
-                total_paths += 1
+        else:
+            for region in g["regions"]:
+                for transform, ds in region:
+                    compound = " ".join(_simplify_d(d, _RDP_EPSILON) for d in ds)
+                    t_attr = f' transform="{transform}"' if transform else ""
+                    lines.append(f'    <path{t_attr} d="{compound}"/>')
+                    total_paths += 1
         lines.append("  </g>")
 
     lines.append("</svg>")
-    Path(output_path).write_text("\n".join(lines), encoding="utf-8")
+    Path(output_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # Stage 7 path count guard
+    if quiet:
+        return
     if total_paths > _PATH_COUNT_ERROR:
         print(f"      [warn] {total_paths} paths — far too many (>5000). Increase Potrace --opttolerance or RDP epsilon.")
     elif total_paths > _PATH_COUNT_WARN:

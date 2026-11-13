@@ -25,7 +25,7 @@ _MODE             = "spline"
 _HIERARCHICAL     = "stacked"
 _CORNER_THRESHOLD = 60
 _LENGTH_THRESHOLD = 2.0
-_MAX_TRACE_DIM    = 3000
+_MAX_TRACE_DIM    = 8000
 
 DEFAULT_PARAMS = dict(
     colormode="color",
@@ -41,33 +41,37 @@ DEFAULT_PARAMS = dict(
 
 def _prepare_image(input_png: str) -> tuple[str, str | None]:
     """
-    Ensure the image is RGB and within _MAX_TRACE_DIM before tracing.
+    Ensure the image is RGB (or RGBA when transparent — vtracer skips
+    transparent pixels natively) and within _MAX_TRACE_DIM before tracing.
     Returns (path_to_use, temp_path_or_None).
     """
+    from pipeline.imaging import has_transparency
+
     with Image.open(input_png) as img:
         orig_mode = img.mode
         w, h = img.size
+        target_mode = "RGBA" if has_transparency(img) else "RGB"
 
     scale         = min(1.0, _MAX_TRACE_DIM / max(w, h))
     needs_resize  = scale < 1.0
-    needs_convert = orig_mode != "RGB"
+    needs_convert = orig_mode != target_mode
 
     if not (needs_resize or needs_convert):
         return input_png, None
 
     with Image.open(input_png) as img:
-        rgb = img.convert("RGB")
+        converted = img.convert(target_mode)
         if needs_resize:
-            new_w, new_h = int(w * scale), int(h * scale)
-            rgb = rgb.resize((new_w, new_h), Image.LANCZOS)
+            new_w, new_h = round(w * scale), round(h * scale)
+            converted = converted.resize((new_w, new_h), Image.LANCZOS)
             print(f"      [vtracer] resized {w}x{h} -> {new_w}x{new_h} for tracing")
         else:
-            print(f"      [vtracer] converted {orig_mode} -> RGB for tracing")
+            print(f"      [vtracer] converted {orig_mode} -> {target_mode} for tracing")
 
     tmp = tempfile.NamedTemporaryFile(
         suffix=".png", delete=False, dir=tempfile.gettempdir()
     )
-    rgb.save(tmp.name, format="PNG")
+    converted.save(tmp.name, format="PNG")
     tmp.close()
     return tmp.name, tmp.name
 

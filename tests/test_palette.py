@@ -1,0 +1,150 @@
+"""Palette extraction, edge-pixel assignment and topology-safe refinement."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import unittest
+
+import numpy as np
+from PIL import Image
+
+from helpers import GREY, NAVY, WHITE, YELLOW, antialiased, jpeg
+from pipeline.palette import (assign_labels, despeckle, edge_sigma, extract_palette, refine_labels,
+                              restore_lost, rgb_to_lab, smooth_labels, speck_size, unify_text_colours)
+
+
+def _nearest_index(palette, colour):
+    lab = rgb_to_lab(palette.colors_rgb.reshape(-1, 1, 3)).reshape(-1, 3)
+    ref = rgb_to_lab(np.array([[colour]], np.uint8)).reshape(3)
+    return int(np.argmin(np.linalg.norm(lab - ref, axis=1)))
+
+
+class PaletteTests(unittest.TestCase):
+    def test_halo_does_not_borrow_unrelated_colours(self):
+        """Edge pixels of navy shapes become navy/white, never the grey or yellow of distant bars."""
+        def draw(d, s):
+            d.rectangle([0, 0, 400 * s, 6 * s], fill=YELLOW)
+            d.rectangle([0, 290 * s, 200 * s, 300 * s], fill=GREY)
+            for x in range(20, 360, 70):
+                d.polygon([(x * s, 250 * s), ((x + 30) * s, 40 * s), ((x + 60) * s, 250 * s)], outline=NAVY, width=7 * s)
+            d.ellipse([150 * s, 100 * s, 260 * s, 210 * s], fill=NAVY)
+        img = jpeg(antialiased(draw, (400, 300), WHITE + (255,)), 70).resize((800, 600), Image.LANCZOS)
+        pal = extract_palette(np.asarray(img), upscale=2.0)
+        self.assertEqual(len(pal.colors_rgb), 4)
+        labels = refine_labels(pal.labels, 2.0)
+        body = labels[30:560, :]
+        self.assertEqual(int(np.isin(body, [_nearest_index(pal, GREY), _nearest_index(pal, YELLOW)]).sum()), 0)
+        self.assertTrue(pal.is_flat_art)
+
+    def test_thin_lines_are_kept(self):
+        def draw(d, s):
+            for y in range(20, 200, 30):
+                d.line([(10 * s, y * s), (390 * s, (y + 15) * s)], fill=(0, 0, 0), width=2 * s)
+        img = antialiased(draw, (400, 220), (255, 255, 255, 255)).convert("RGB").resize((800, 440), Image.LANCZOS)
+        pal = extract_palette(np.asarray(img), upscale=2.0)
+        self.assertEqual(len(pal.colors_rgb), 2)
+        labels = refine_labels(pal.labels, 2.0)
+        dark = int(np.argmin(pal.colors_rgb.sum(1)))
+        self.assertTrue(all((labels[:, x] == dark).any() for x in range(30, 770, 20)))
+
+    def test_gradient_is_not_flat_art(self):
+        g = np.zeros((300, 600, 3), np.uint8)
+        g[:, :, 0] = np.linspace(30, 230, 600)[None, :]
+        g[:, :, 1] = 60
+        g[:, :, 2] = np.linspace(200, 40, 600)[None, :]
+        self.assertFalse(extract_palette(g).is_flat_art)
+
+    def test_close_inks_stay_separate(self):
+        def draw(d, s):
+            d.rectangle([20 * s, 20 * s, 180 * s, 180 * s], fill=(0, 120, 60))
+            d.rectangle([220 * s, 20 * s, 380 * s, 180 * s], fill=(0, 150, 80))
+        pal = extract_palette(np.asarray(jpeg(antialiased(draw, (400, 200), (255, 255, 255, 255)))))
+        self.assertEqual(len(pal.colors_rgb), 3)
+
+    def test_intentional_thin_outline_survives(self):
+        def draw(d, s):
+            for x in range(20, 380, 90):
+                d.rounded_rectangle([x * s, 30 * s, (x + 70) * s, 170 * s], radius=12 * s,
+                                    fill=NAVY, outline=YELLOW, width=2 * s)
+        img = jpeg(antialiased(draw, (400, 200), WHITE + (255,)), 80).resize((800, 400), Image.LANCZOS)
+        pal = extract_palette(np.asarray(img), upscale=2.0)
+        self.assertEqual(len(pal.colors_rgb), 3)
+        yi = _nearest_index(pal, YELLOW)
+        self.assertLess(np.linalg.norm(pal.colors_rgb[yi].astype(int) - np.array(YELLOW)), 50)
+        labels = refine_labels(pal.labels, 2.0)
+        self.assertTrue(all((labels[y, :] == yi).sum() >= 8 for y in range(100, 300, 10)))
+
+    def test_transparency(self):
+        def draw(d, s):
+            d.ellipse([20 * s, 20 * s, 180 * s, 180 * s], fill=(230, 57, 70, 255))
+        rgba = np.asarray(antialiased(draw, (200, 200), (0, 0, 0, 0)))
+        pal = extract_palette(np.ascontiguousarray(rgba[:, :, :3]), rgba[:, :, 3] >= 128)
+        self.assertEqual(len(pal.colors_rgb), 1)
+        self.assertTrue((pal.labels == -1).any())
+
+    def test_small_text_is_not_erased_by_its_background(self):
+        """Regression: dark-olive label text between two palette inks must not turn white."""
+        def draw(d, s):
+            d.rectangle([0, 0, 600 * s, 150 * s], fill=(0, 0, 0))                 # big black area
+            d.rectangle([0, 150 * s, 600 * s, 300 * s], fill=(68, 75, 34))       # big olive area
+            for x in range(20, 580, 14):                                          # small text strokes
+                d.rectangle([x * s, 330 * s, (x + 3) * s, 345 * s], fill=(40, 45, 22))
+        img = np.asarray(jpeg(antialiased(draw, (600, 380), (255, 255, 255, 255)), 85))
+        pal = extract_palette(img, upscale=1.0)
+        labels = refine_labels(pal.labels, 1.0)
+        white = _nearest_index(pal, (255, 255, 255))
+        strip = labels[333:343, 20:580]
+        self.assertGreater(float(np.mean(strip != white)), 0.15)
+
+    def test_restore_lost_keeps_small_holes(self):
+        before = np.ones((40, 40), np.int16)
+        before[19:21, 10:30] = 0                      # 2 px slit (a small letter counter)
+        erased = before.copy()
+        erased[19:21, 10:30] = 1                      # what an over-eager smoothing step does
+        restored = restore_lost(before, erased, 3)
+        self.assertTrue((restored[19:21, 10:30] == 0).all())
+        # a feature that merely shrank is left as the smoothing made it
+        shrunk = before.copy()
+        shrunk[19:21, 10:15] = 1
+        self.assertTrue((restore_lost(before, shrunk, 3) == shrunk).all())
+        # real smoothing + restore never loses the slit
+        smoothed = restore_lost(before, smooth_labels(before, 2.0), 3)
+        self.assertTrue((smoothed[19:21, 10:30] == 0).any())
+
+    def test_despeckle_respects_protected_text(self):
+        labels = np.zeros((50, 50), np.int16)
+        labels[10:12, 10:12] = 1                       # 4 px dot
+        self.assertFalse((despeckle(labels, 10) == 1).any())
+        protect = np.zeros_like(labels, bool)
+        protect[5:20, 5:20] = True
+        self.assertTrue((despeckle(labels, 10, protect) == 1).any())
+
+    def test_unify_text_colours_per_word(self):
+        colors_lab = rgb_to_lab(np.array([[[255, 255, 255]], [[0, 0, 0]], [[68, 75, 34]]], np.uint8)).reshape(-1, 3)
+        labels = np.zeros((40, 100), np.int16)
+        labels[10:30, 10:40] = 1                       # word in black ...
+        labels[10:30, 50:60] = 2                       # ... with one olive letter
+        out = unify_text_colours(labels, colors_lab, [(5, 5, 70, 30)])
+        self.assertTrue((out[10:30, 50:60] == 1).all())
+        # dark text on an olive BACKGROUND must not merge into the background
+        bg = np.full((40, 100), 2, np.int16)
+        bg[10:30, 10:40] = 1
+        out = unify_text_colours(bg, colors_lab, [(5, 5, 70, 30)])
+        self.assertTrue((out[10:30, 10:40] == 1).all())
+
+    def test_assign_labels_with_fixed_palette(self):
+        def draw(d, s):
+            d.ellipse([10 * s, 10 * s, 90 * s, 90 * s], fill=NAVY)
+        img = np.asarray(antialiased(draw, (100, 100), WHITE + (255,)).convert("RGB"))
+        pal = extract_palette(img)
+        big = np.asarray(Image.fromarray(img).resize((300, 300), Image.LANCZOS))
+        labels = assign_labels(big, np.ones((300, 300), bool), pal.colors_lab, 3.0)
+        self.assertEqual(set(np.unique(labels)), {0, 1})
+
+    def test_speck_and_sigma_scale_with_upscale(self):
+        self.assertLess(speck_size(1.0), speck_size(3.0))
+        self.assertLess(edge_sigma(1.0), edge_sigma(4.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

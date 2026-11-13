@@ -1,0 +1,921 @@
+"""
+Palette extraction for flat-colour artwork (logos, icons, clip art).
+
+Why this exists
+---------------
+Raster logos are almost never truly flat: every edge carries anti-aliasing,
+resampling or JPEG "halo" pixels whose colours lie *between* the two colours
+they separate (navy | lavender | white). A pixel-count–weighted quantizer
+(PIL median cut) then spends its palette on six near-identical navies while
+lumping a small but real colour (a yellow bar) together with the halo pixels.
+The tracer turns those halo colours into a visible outline band around every
+shape, and the real accent colour comes out muddy.
+
+Approach (CIELAB, perceptual distances)
+---------------------------------------
+1. Estimate the palette only from *flat* pixels — pixels whose 5x5
+   neighbourhood barely changes colour. Edge/halo pixels are excluded, so they
+   cannot create palette entries.
+2. k-means in LAB, then merge centres closer than MERGE_DELTA_E (JPEG noise
+   splits one ink into several clusters) and drop clusters too small to matter.
+   Colours that exist only in thin strokes (no flat pixels) are recovered from
+   pixels that no palette colour or two-colour blend explains.
+3. Assign every pixel. Pixels close to a palette colour take it. Every other
+   pixel is modelled as an anti-aliased blend of two colours present within a
+   few pixels (fitted in RGB, where resampling mixes colours, with up to 30 %
+   ringing overshoot) and goes to the nearer end of that blend — the 50 %
+   point of the ramp, i.e. the true sub-pixel edge. A navy/white halo pixel
+   therefore becomes navy or white, never an unrelated colour (a dark grey
+   elsewhere) that happens to be numerically closer.
+4. Dissolve palette entries that are thin bands (no solid body) and either
+   lie between two neighbouring colours (a halo band) or match the lightness
+   of a larger neighbour while differing mostly in hue (JPEG chroma bleed).
+5. (analyze_image) Absorb specks and smooth staircase edges on the label map.
+
+`is_flat_art` tells callers whether snapping the image to this palette is
+safe. Photos and gradients fit a small palette poorly; snapping them would
+posterize, so callers leave them alone.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+MAX_COLORS = 16            # hard cap on palette size
+_KMEANS_K = 24             # initial clusters (merged down afterwards)
+MERGE_DELTA_E = 10.0       # centres closer than this are the same ink
+_FLAT_RANGE = 7.0          # max LAB channel range in a 5x5 window for a "flat" pixel
+_FLAT_WINDOW = 5
+_MIN_CLUSTER_SHARE = 0.0005    # of flat pixels — smaller clusters are noise
+_MAX_SAMPLES = 250_000
+
+# Transition (anti-alias / halo) detection
+_THIN_ERODE_ITER = 2       # 3x3 erosions; bands up to ~4 px wide vanish
+_THIN_CORE_FRAC = 0.2      # < 20 % of the pixels survive erosion -> "thin"
+_BETWEEN_MAX_DIST = 0.25   # distance to the A-B segment, as a fraction of |AB|
+_BETWEEN_MIN_DIST = 8.0    # ... but always allow at least this many ΔE
+_NEIGHBOUR_MIN_SHARE = 0.1
+_SHADOW_DELTA_E = 25.0     # a thin band this close (chroma-discounted) to a LARGER
+                           # neighbour is an artefact (JPEG chroma bleed, ringing)
+_SHADOW_CHROMA_WEIGHT = 0.5  # JPEG stores chroma at half resolution: bleed shifts hue
+                             # but keeps lightness, so chroma differences count half
+
+# Edge-pixel assignment: pixels this close to a palette colour simply take it;
+# the rest are fitted as a blend of two colours present nearby (see _assign_local).
+_ANCHOR_DELTA_E = 6.0
+
+# Component-level fringe clean-up (see _clean_fringe): a THIN component that is
+# SANDWICHED between two other colours is a halo / colour-bleed artefact when its
+# pixels are explained by a blend of those two colours (or it is a chroma shadow
+# of one of them). Text and lines on a plain background have one neighbour
+# colour and are never touched.
+_FRINGE_MAX_RESID = 12.0   # mean blend residual (dE) for a halo band
+_FRINGE_MARGIN = 4.0       # blend must explain the band nearly as well as its own colour
+_SANDWICH_SHARE = 0.25     # each neighbour must touch this share of the band's pixels
+
+# Region colour consistency (see _unify_small_regions): a small connected
+# shape — a letter, an icon — made of two SIMILAR palette colours is one ink
+# whose colour lies between them; it gets the single colour nearest its mean.
+_UNIFY_DELTA_E = 45.0      # colours closer than this may be one ink split in two
+_UNIFY_MAX_SHARE = 0.003   # only regions up to this share of the image (letters, icons)
+_UNIFY_MIN_PX = 2000
+
+# Sub-pixel feature recovery (see _recover_thin_features): a thin streak that is
+# clearly lighter than the shape around it (the counter of a small 'e') or
+# clearly darker than the area around it (a faint hairline) is kept even when it
+# never crosses the 50 % point of its anti-alias ramp.
+_THIN_CONTRAST = 0.35      # share of the lightness gap the streak must reach
+_THIN_MIN_DL = 20.0        # colours must differ this much in lightness
+
+# Missing-colour recovery: thin strokes (hairlines, line art, small text) have
+# no flat pixels, so step 1 never samples their colour. Non-flat pixels that no
+# palette colour or two-colour blend explains are clustered into new entries.
+_MISSING_DELTA_E = 15.0    # residual above which a pixel is "unexplained"
+_MISSING_MIN_SHARE = 0.001 # unexplained cluster must cover this share of the image
+_MISSING_CORE_DELTA_E = 8.0  # ...with that many pixels this close to its colour: a real
+                             # stroke has a solid core, JPEG chroma noise is diffuse
+
+# Off-white / off-black inks (JPEG paper tone, #f9f9f8) snap to pure white / black.
+_PURE_SNAP_DELTA_E = 4.0
+
+# Flat-art classification
+# Measured on 21 samples: flat logos 0.96-1.00, gradient/photo artwork 0.52-0.58.
+_FIT_DELTA_E = 4.0         # a flat pixel "fits" when this close to its palette colour
+_MIN_FIT = 0.9             # fraction of flat pixels that must fit
+_MIN_FLAT_SHARE = 0.25     # flat pixels must be at least this share of the image
+
+
+@dataclass
+class Palette:
+    colors_rgb: np.ndarray          # (K, 3) uint8, sorted by area, largest first
+    colors_lab: np.ndarray          # (K, 3) float32
+    labels: np.ndarray              # (H, W) int16 index into colors; -1 = transparent
+    areas: np.ndarray               # (K,) pixel count per colour
+    is_flat_art: bool
+    stats: dict = field(default_factory=dict)
+
+    def snapped_rgb(self, fill=(255, 255, 255)) -> np.ndarray:
+        """Image with every opaque pixel replaced by its palette colour."""
+        out = np.empty(self.labels.shape + (3,), dtype=np.uint8)
+        out[:] = np.asarray(fill, dtype=np.uint8)
+        opaque = self.labels >= 0
+        out[opaque] = self.colors_rgb[self.labels[opaque]]
+        return out
+
+    def describe(self) -> str:
+        cols = ", ".join("#{:02x}{:02x}{:02x}".format(*c) for c in self.colors_rgb)
+        kind = "flat-colour art" if self.is_flat_art else "continuous-tone (not snapped)"
+        return (f"{len(self.colors_rgb)} colours [{cols}] — {kind}; "
+                f"fit={self.stats.get('fit', 0):.3f} flat={self.stats.get('flat_share', 0):.2f}")
+
+
+# ── colour conversions ────────────────────────────────────────────────────────
+
+def rgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    """uint8 RGB (..., 3) -> float32 LAB (L 0-100, a/b ~ -128..127)."""
+    shape = rgb.shape
+    flat = rgb.reshape(-1, 1, 3).astype(np.float32) / 255.0
+    return cv2.cvtColor(flat, cv2.COLOR_RGB2Lab).reshape(shape)
+
+
+def lab_to_rgb(lab: np.ndarray) -> np.ndarray:
+    shape = lab.shape
+    rgb = cv2.cvtColor(lab.reshape(-1, 1, 3).astype(np.float32), cv2.COLOR_Lab2RGB)
+    return np.clip(np.rint(rgb * 255.0), 0, 255).astype(np.uint8).reshape(shape)
+
+
+def _lab_to_rgb_f(lab: np.ndarray) -> np.ndarray:
+    """LAB (N, 3) -> float RGB 0..255 (N, 3), unrounded."""
+    rgb = cv2.cvtColor(lab.reshape(-1, 1, 3).astype(np.float32), cv2.COLOR_Lab2RGB)
+    return np.clip(rgb.reshape(-1, 3) * 255.0, 0, 255)
+
+
+def _rgb_f_to_lab(rgb: np.ndarray) -> np.ndarray:
+    """float RGB 0..255 (N, 3) -> LAB (N, 3)."""
+    return cv2.cvtColor((rgb.reshape(-1, 1, 3) / 255.0).astype(np.float32), cv2.COLOR_RGB2Lab).reshape(-1, 3)
+
+
+_OVERSHOOT = 0.3   # resampling (Lanczos/bicubic) ringing overshoots a blend by up to ~30 %
+
+
+def _blend_fit(p_lab: np.ndarray, p_rgb: np.ndarray, a_rgb: np.ndarray, b_rgb: np.ndarray,
+               lo: float, hi: float) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Model pixels as a blend a + t*(b - a). Anti-aliasing and resampling mix
+    colours in (gamma-encoded) RGB, so t is fitted in RGB; the residual is the
+    perceptual (LAB) distance to the fitted blend (clipped to the RGB gamut,
+    as overshoot is). Returns (t, residual).
+    """
+    ab = b_rgb - a_rgb
+    denom = float(ab @ ab)
+    if denom == 0:
+        return np.zeros(len(p_lab), np.float32), np.linalg.norm(p_lab - _rgb_f_to_lab(a_rgb[None]), axis=1)
+    tt = np.clip((p_rgb - a_rgb) @ ab / denom, lo, hi).astype(np.float32)
+    blend = np.clip(a_rgb[None, :] + tt[:, None] * ab[None, :], 0, 255)
+    return tt, np.linalg.norm(p_lab - _rgb_f_to_lab(blend), axis=1)
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def _flat_mask(lab: np.ndarray, opaque: np.ndarray) -> np.ndarray:
+    kernel = np.ones((_FLAT_WINDOW, _FLAT_WINDOW), np.uint8)
+    rng = np.zeros(lab.shape[:2], np.float32)
+    for c in range(3):
+        ch = np.ascontiguousarray(lab[:, :, c])
+        rng = np.maximum(rng, cv2.dilate(ch, kernel) - cv2.erode(ch, kernel))
+    # Transparent neighbours must not make an opaque edge pixel look flat.
+    opaque_core = cv2.erode(opaque.astype(np.uint8), kernel).astype(bool)
+    return (rng < _FLAT_RANGE) & opaque_core
+
+
+def _nearest(points: np.ndarray, centers: np.ndarray, chunk: int = 262_144) -> tuple[np.ndarray, np.ndarray]:
+    """Index of and distance to the nearest centre for each point (N, 3)."""
+    idx = np.empty(len(points), np.int16)
+    dist = np.empty(len(points), np.float32)
+    c2 = (centers ** 2).sum(1)
+    for s in range(0, len(points), chunk):
+        p = points[s:s + chunk]
+        d2 = (p ** 2).sum(1)[:, None] - 2.0 * p @ centers.T + c2[None, :]
+        i = d2.argmin(1)
+        idx[s:s + chunk] = i
+        dist[s:s + chunk] = np.sqrt(np.maximum(d2[np.arange(len(p)), i], 0))
+    return idx, dist
+
+
+def _merge_close(centers: np.ndarray, weights: np.ndarray, threshold: float) -> tuple[np.ndarray, np.ndarray]:
+    centers = centers.astype(np.float64).copy()
+    weights = weights.astype(np.float64).copy()
+    while len(centers) > 1:
+        d = np.linalg.norm(centers[:, None] - centers[None], axis=2)
+        np.fill_diagonal(d, np.inf)
+        i, j = np.unravel_index(np.argmin(d), d.shape)
+        if d[i, j] >= threshold:
+            break
+        w = weights[i] + weights[j]
+        centers[i] = (centers[i] * weights[i] + centers[j] * weights[j]) / max(w, 1e-9)
+        weights[i] = w
+        centers = np.delete(centers, j, axis=0)
+        weights = np.delete(weights, j)
+    return centers.astype(np.float32), weights
+
+
+def _lloyd(samples: np.ndarray, centers: np.ndarray, iters: int = 3) -> tuple[np.ndarray, np.ndarray]:
+    for _ in range(iters):
+        idx, _ = _nearest(samples, centers)
+        counts = np.bincount(idx, minlength=len(centers)).astype(np.float64)
+        new = centers.copy()
+        for k in range(len(centers)):
+            if counts[k] > 0:
+                new[k] = samples[idx == k].mean(0)
+        centers = new
+    idx, _ = _nearest(samples, centers)
+    return centers, np.bincount(idx, minlength=len(centers)).astype(np.float64)
+
+
+def _segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    ab = b - a
+    denom = float(ab @ ab)
+    if denom == 0:
+        return float(np.linalg.norm(p - a)), 0.0
+    t = float((p - a) @ ab) / denom
+    proj = a + np.clip(t, 0, 1) * ab
+    return float(np.linalg.norm(p - proj)), t
+
+
+def _fit_blends(pts: np.ndarray, pts_rgb: np.ndarray, avail: np.ndarray, centers: np.ndarray,
+                centers_rgb: np.ndarray, out: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Best single colour or two-colour blend among the available colours per pixel."""
+    k_count = len(centers)
+    best = np.full(len(pts), np.inf, np.float32)
+    for k in range(k_count):                                 # single colours
+        idx = np.flatnonzero(avail[:, k])
+        d = np.linalg.norm(pts[idx] - centers[k], axis=1)
+        better = d < best[idx]
+        best[idx[better]] = d[better]
+        out[idx[better]] = k
+    for i in range(k_count):                                 # two-colour blends
+        for j in range(i + 1, k_count):
+            idx = np.flatnonzero(avail[:, i] & avail[:, j])
+            if len(idx) == 0:
+                continue
+            tt, resid = _blend_fit(pts[idx], pts_rgb[idx], centers_rgb[i], centers_rgb[j],
+                                   -_OVERSHOOT, 1.0 + _OVERSHOOT)
+            better = resid < best[idx]
+            sel = idx[better]
+            best[sel] = resid[better]
+            out[sel] = np.where(tt[better] < 0.5, i, j)
+    return out, best
+
+
+def _assign_local(lab: np.ndarray, rgb: np.ndarray, opaque: np.ndarray,
+                  centers: np.ndarray, radius: int) -> np.ndarray:
+    """
+    Label every opaque pixel.
+
+    Pixels within _ANCHOR_DELTA_E of a palette colour take it. Every other
+    pixel is modelled as either a single colour or an anti-aliased BLEND of two
+    colours, choosing among the colours that occur within `radius` px —
+    including the pixel's OWN nearest colour, so an isolated stroke of small
+    text can never be replaced by its background. A blended pixel goes to the
+    nearer end of its blend (the 50 % point of the anti-alias ramp = the true
+    sub-pixel edge). Halo pixels between navy and white therefore become navy
+    or white; whatever fringe survives is removed per component by
+    _clean_fringe.
+    """
+    h, w = opaque.shape
+    k_count = len(centers)
+    labels = np.full((h, w), -1, np.int16)
+    dist = np.full((h, w), np.inf, np.float32)
+    labels[opaque], dist[opaque] = _nearest(lab[opaque].astype(np.float32), centers)
+    loose = opaque & (dist > _ANCHOR_DELTA_E)
+    if not loose.any() or k_count < 2:
+        return labels
+
+    window = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
+    pts = lab[loose].astype(np.float32)                      # (N, 3)
+    pts_rgb = rgb[loose].astype(np.float32)
+    centers_rgb = _lab_to_rgb_f(centers)
+    avail = np.empty((len(pts), k_count), bool)
+    for k in range(k_count):
+        avail[:, k] = cv2.dilate((labels == k).astype(np.uint8), window)[loose].astype(bool)
+
+    out, _ = _fit_blends(pts, pts_rgb, avail, centers, centers_rgb, labels[loose].copy())
+    labels[loose] = out
+    return labels
+
+
+def _clean_fringe(labels: np.ndarray, lab: np.ndarray, rgb: np.ndarray,
+                  centers: np.ndarray, upscale: float) -> np.ndarray:
+    """
+    Remove halo / colour-bleed artefacts per connected component.
+
+    A component of colour k is an artefact when it is
+      - thin (nothing survives an erosion of ~1.5*upscale px), and
+      - sandwiched: two other colours A and B each touch >= 25 % of it, and
+      - either its pixels are explained by an A-B blend about as well as by
+        k itself (anti-alias / JPEG halo band), or k is a chroma shadow of A
+        or B (same lightness, hue shifted — JPEG chroma subsampling), or the
+        band is a HAIRLINE (about one source pixel wide): at that width a
+        band between two colours is edge blending whatever its colour (the
+        grey edge pixels a JPEG puts around navy letters).
+    Its pixels are then re-assigned to A or B (blend: by the side of the 50 %
+    point; shadow: to the colour it shadows). Real thin features — text and
+    hairlines on a plain background (one neighbour), or an outline whose
+    colour is not a blend of its neighbours — are kept.
+    """
+    k_count = len(centers)
+    if k_count < 3:
+        return labels
+    k3 = np.ones((3, 3), np.uint8)
+    erode_iter = max(1, int(round(1.5 * upscale)))
+    hair_iter = max(1, int(round(0.5 * upscale)))
+    centers_rgb = _lab_to_rgb_f(centers)
+    weight = np.array([1.0, _SHADOW_CHROMA_WEIGHT, _SHADOW_CHROMA_WEIGHT], np.float32)
+    near = None  # dilated masks per label, computed on first need
+    out = labels.copy()
+    flat_lab = lab.reshape(-1, 3)
+    flat_rgb = rgb.reshape(-1, 3)
+
+    for k in range(k_count):
+        mask = (labels == k).astype(np.uint8)
+        n, comp = cv2.connectedComponents(mask, connectivity=8)
+        if n <= 1:
+            continue
+        area = np.bincount(comp.ravel(), minlength=n)
+        core = cv2.erode(mask, k3, iterations=erode_iter).astype(bool)
+        thin = np.bincount(comp[core], minlength=n) == 0
+        thin[0] = False
+        hair_core = cv2.erode(mask, k3, iterations=hair_iter).astype(bool)
+        hair = thin & (np.bincount(comp[hair_core], minlength=n) == 0)
+        if not thin.any():
+            continue
+        if near is None:
+            near = [cv2.dilate((labels == j).astype(np.uint8), k3, iterations=2).astype(bool)
+                    for j in range(k_count)]
+        tmask = thin[comp]
+        share = np.zeros((k_count, n), np.float64)
+        for j in range(k_count):
+            if j != k:
+                share[j] = np.bincount(comp[tmask & near[j]], minlength=n) / np.maximum(area, 1)
+        order = np.argsort(-share, axis=0)
+        a_of, b_of = order[0], order[1]
+        cols = np.arange(n)
+        sandwiched = (thin & (share[a_of, cols] >= _SANDWICH_SHARE)
+                      & (share[b_of, cols] >= _SANDWICH_SHARE))
+        if not sandwiched.any():
+            continue
+
+        pix = np.flatnonzero(sandwiched[comp].ravel())
+        cid = comp.ravel()[pix]
+        p_lab = flat_lab[pix].astype(np.float32)
+        p_rgb = flat_rgb[pix].astype(np.float32)
+        own = np.linalg.norm(p_lab - centers[k], axis=1)
+        resid = np.empty(len(pix), np.float32)
+        tt = np.empty(len(pix), np.float32)
+        pair_key = a_of[cid] * k_count + b_of[cid]
+        for key in np.unique(pair_key):
+            sel = pair_key == key
+            ai, bi = divmod(int(key), k_count)
+            tt[sel], resid[sel] = _blend_fit(p_lab[sel], p_rgb[sel], centers_rgb[ai], centers_rgb[bi],
+                                             -_OVERSHOOT, 1.0 + _OVERSHOOT)
+        cnt = np.maximum(np.bincount(cid, minlength=n), 1)
+        mean_resid = np.bincount(cid, weights=resid, minlength=n) / cnt
+        mean_own = np.bincount(cid, weights=own, minlength=n) / cnt
+        blend_ok = (mean_resid <= _FRINGE_MAX_RESID) & (mean_resid <= mean_own + _FRINGE_MARGIN)
+
+        d_a = np.linalg.norm((centers[a_of] - centers[k]) * weight, axis=1)
+        d_b = np.linalg.norm((centers[b_of] - centers[k]) * weight, axis=1)
+        shadow_to = np.where(d_a <= d_b, a_of, b_of)
+        shadow_ok = np.minimum(d_a, d_b) < _SHADOW_DELTA_E
+
+        new = np.full(len(pix), -2, np.int32)
+        by_blend = blend_ok[cid]
+        new[by_blend] = np.where(tt[by_blend] < 0.5, a_of[cid][by_blend], b_of[cid][by_blend])
+        by_shadow = ~by_blend & shadow_ok[cid]
+        new[by_shadow] = shadow_to[cid][by_shadow]
+        by_hair = ~by_blend & ~by_shadow & hair[cid]
+        new[by_hair] = np.where(tt[by_hair] < 0.5, a_of[cid][by_hair], b_of[cid][by_hair])
+        change = new >= 0
+        out.reshape(-1)[pix[change]] = new[change]
+    return out
+
+
+def _similar_groups(centers: np.ndarray, threshold: float) -> list[list[int]]:
+    """Groups of palette colours connected by distances below threshold."""
+    k_count = len(centers)
+    parent = list(range(k_count))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(k_count):
+        for j in range(i + 1, k_count):
+            if np.linalg.norm(centers[i] - centers[j]) < threshold:
+                parent[find(i)] = find(j)
+    groups: dict[int, list[int]] = {}
+    for i in range(k_count):
+        groups.setdefault(find(i), []).append(i)
+    return [g for g in groups.values() if len(g) > 1]
+
+
+def _unify_small_regions(labels: np.ndarray, lab: np.ndarray, centers: np.ndarray) -> np.ndarray:
+    """
+    One colour per small shape. Small text is often printed in an ink between
+    two palette colours (dark olive between black and olive); per-pixel
+    nearest-colour then paints each letter half black, half olive. Every small
+    connected region built from colours of one similarity group is given the
+    group colour nearest the region's mean colour. Large regions (a black tree
+    on an olive brush stroke) are left alone.
+    """
+    groups = _similar_groups(centers, _UNIFY_DELTA_E)
+    if not groups:
+        return labels
+    max_area = max(_UNIFY_MIN_PX, int(_UNIFY_MAX_SHARE * labels.size))
+    out = labels.copy()
+    flat_lab = lab.reshape(-1, 3)
+    for group in groups:
+        member = np.isin(labels, group)
+        n, comp, stats, _ = cv2.connectedComponentsWithStats(member.astype(np.uint8), connectivity=8)
+        if n <= 1:
+            continue
+        small = stats[:, cv2.CC_STAT_AREA] <= max_area
+        small[0] = False
+        if not small.any():
+            continue
+        pix = np.flatnonzero((small[comp] & member).ravel())
+        cid = comp.ravel()[pix]
+        # Mean over the region's confident pixels (close to their own colour);
+        # anti-aliased edge pixels would drag it towards the background.
+        own = np.linalg.norm(flat_lab[pix] - centers[labels.reshape(-1)[pix]], axis=1)
+        wgt = (own <= 15.0).astype(np.float64)
+        none = np.bincount(cid, weights=wgt, minlength=n) == 0
+        wgt[none[cid]] = 1.0
+        cnt = np.maximum(np.bincount(cid, weights=wgt, minlength=n), 1e-9)
+        mean = np.stack([np.bincount(cid, weights=flat_lab[pix, c] * wgt, minlength=n) / cnt
+                         for c in range(3)], 1)
+        g = np.asarray(group)
+        d = np.linalg.norm(mean[:, None, :] - centers[g][None, :, :], axis=2)   # (n, |g|)
+        target = g[np.argmin(d, axis=1)]
+        out.reshape(-1)[pix] = target[cid]
+    return out
+
+
+def _recover_thin_features(labels: np.ndarray, lab: np.ndarray, centers: np.ndarray,
+                           upscale: float) -> np.ndarray:
+    """
+    Keep sub-pixel features that the 50 % rule erases. A morphological top-hat
+    on lightness finds streaks narrower than ~2 source pixels that are lighter
+    than their surroundings (letter counters, gaps between letters); a
+    black-hat finds darker ones (hairlines). Where such a streak reaches
+    _THIN_CONTRAST of the lightness gap to a lighter (darker) colour present
+    nearby, it takes that colour.
+    """
+    k_count = len(centers)
+    if k_count < 2:
+        return labels
+    size = max(3, 2 * int(round(upscale)) + 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    light = np.ascontiguousarray(lab[:, :, 0], dtype=np.float32)
+    tophat = light - cv2.morphologyEx(light, cv2.MORPH_OPEN, kernel)
+    blackhat = cv2.morphologyEx(light, cv2.MORPH_CLOSE, kernel) - light
+    lum = centers[:, 0]
+    window = np.ones((size + 2, size + 2), np.uint8)
+    out = labels.copy()
+    best_gap = np.full(labels.shape, np.inf, np.float32)
+    for j in range(k_count):
+        near_j = cv2.dilate((labels == j).astype(np.uint8), window).astype(bool)
+        for k in range(k_count):
+            gap = float(lum[j] - lum[k])
+            if abs(gap) < _THIN_MIN_DL:
+                continue
+            response = tophat if gap > 0 else blackhat
+            cand = (labels == k) & near_j & (response >= _THIN_CONTRAST * abs(gap)) & (abs(gap) < best_gap)
+            out[cand] = j
+            best_gap[cand] = abs(gap)
+    return out
+
+
+def _label(lab: np.ndarray, rgb: np.ndarray, opaque: np.ndarray, centers: np.ndarray,
+           upscale: float) -> np.ndarray:
+    radius = int(np.clip(round(2 * upscale + 1), 3, 9))
+    labels = _assign_local(lab, rgb, opaque, centers, radius)
+    labels = _clean_fringe(labels, lab, rgb, centers, upscale)
+    labels = _recover_thin_features(labels, lab, centers, upscale)
+    labels[~opaque] = -1
+    return _unify_small_regions(labels, lab, centers)
+
+
+def _mix_residual(pts: np.ndarray, pts_rgb: np.ndarray, centers: np.ndarray) -> np.ndarray:
+    """
+    Distance from each point to the nearest palette colour or two-colour blend.
+    Blends may overshoot either end by _OVERSHOOT (ringing next to edges makes
+    pixels darker than the dark ink / lighter than the light one).
+    """
+    centers_rgb = _lab_to_rgb_f(centers)
+    best = np.full(len(pts), np.inf, np.float32)
+    for k in range(len(centers)):
+        best = np.minimum(best, np.linalg.norm(pts - centers[k], axis=1))
+    for i in range(len(centers)):
+        for j in range(i + 1, len(centers)):
+            _, resid = _blend_fit(pts, pts_rgb, centers_rgb[i], centers_rgb[j], -_OVERSHOOT, 1.0 + _OVERSHOOT)
+            best = np.minimum(best, resid)
+    return best
+
+
+def _recover_missing(lab: np.ndarray, rgb: np.ndarray, opaque: np.ndarray, flat: np.ndarray,
+                     centers: np.ndarray, max_colors: int) -> np.ndarray:
+    """Add palette entries for colours present only in thin (non-flat) features."""
+    sel = opaque & ~flat
+    pts, pts_rgb = lab[sel], rgb[sel]
+    if len(pts) == 0:
+        return centers
+    if len(pts) > _MAX_SAMPLES:
+        pick = np.random.default_rng(1).choice(len(pts), _MAX_SAMPLES, replace=False)
+        pts, pts_rgb = pts[pick], pts_rgb[pick]
+    pts = np.ascontiguousarray(pts, dtype=np.float32)
+    pts_rgb = np.ascontiguousarray(pts_rgb, dtype=np.float32)
+    scale = int(opaque.sum()) / max(1, int((opaque & ~flat).sum()))   # sample -> image px
+    min_count = _MISSING_MIN_SHARE * int(opaque.sum()) / scale
+
+    # One colour per round: a thin stroke is almost entirely anti-aliased, so its
+    # pixels form a fan of blends (ink+white, ink+navy, ...). Adding the MOST
+    # distinct cluster first (the pure ink) lets the blend model explain the
+    # rest of the fan in the next round instead of adding every shade.
+    for _ in range(6):
+        if len(centers) >= max_colors:
+            break
+        resid = _mix_residual(pts, pts_rgb, centers)
+        hit = resid > _MISSING_DELTA_E
+        if hit.sum() < max(20, min_count):
+            break
+        cand, cand_res = pts[hit], resid[hit]
+        k = int(min(8, max(1, len(cand) // 50)))
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
+        cv2.setRNGSeed(1)
+        _, lbl, cc = cv2.kmeans(cand, k, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
+        lbl = lbl.ravel()
+        need = max(20, min_count)
+        ranked = []
+        for c in range(k):
+            members = lbl == c
+            if members.sum() >= need:
+                ranked.append((float(np.median(cand_res[members])), c))   # distinctness
+        added = False
+        for _, c in sorted(ranked, reverse=True):
+            # Most distinct half of the cluster = the stroke core, not its blends.
+            members = lbl == c
+            colour = cand[members & (cand_res >= np.median(cand_res[members]))].mean(0)
+            if (np.linalg.norm(pts - colour, axis=1) <= _MISSING_CORE_DELTA_E).sum() >= need:
+                centers = np.vstack([centers, colour[None].astype(np.float32)])
+                added = True
+                break
+        if not added:
+            break
+    return centers
+
+
+def _find_transitions(labels: np.ndarray, centers: np.ndarray) -> list[int]:
+    """
+    Palette entries that are thin bands (no solid body) AND either
+      - lie on the colour line between two neighbouring entries (anti-alias /
+        halo band), or
+      - match the lightness of a LARGER neighbouring entry and differ mostly
+        in hue (JPEG chroma bleed / ringing).
+    Real thin features — hairlines, outlines — contrast strongly with their
+    surroundings and are kept.
+    """
+    k3 = np.ones((3, 3), np.uint8)
+    thin = []
+    for k in range(len(centers)):
+        mask = (labels == k).astype(np.uint8)
+        n = int(mask.sum())
+        if n and cv2.erode(mask, k3, iterations=_THIN_ERODE_ITER).sum() < _THIN_CORE_FRAC * n:
+            thin.append(k)
+    areas = np.bincount(labels[labels >= 0].astype(np.int64), minlength=len(centers))
+    weight = np.array([1.0, _SHADOW_CHROMA_WEIGHT, _SHADOW_CHROMA_WEIGHT], np.float32)
+    out = []
+    for k in thin:
+        mask = (labels == k).astype(np.uint8)
+        ring = cv2.dilate(mask, k3, iterations=2).astype(bool) & ~mask.astype(bool)
+        neigh = labels[ring]
+        neigh = neigh[(neigh >= 0) & (neigh != k)]
+        if len(neigh) == 0:
+            continue
+        counts = np.bincount(neigh, minlength=len(centers)).astype(np.float64)
+        share = counts / counts.sum()
+        shadow_of = [j for j in range(len(centers))
+                     if share[j] >= _NEIGHBOUR_MIN_SHARE and areas[j] > areas[k]
+                     and np.linalg.norm((centers[k] - centers[j]) * weight) < _SHADOW_DELTA_E]
+        if shadow_of:
+            out.append(k)
+            continue
+        cands = [j for j in np.argsort(-share)[:3] if share[j] >= _NEIGHBOUR_MIN_SHARE]
+        for ai in range(len(cands)):
+            for bi in range(ai + 1, len(cands)):
+                a, b = centers[cands[ai]], centers[cands[bi]]
+                dist, t = _segment_distance(centers[k], a, b)
+                limit = max(_BETWEEN_MIN_DIST, _BETWEEN_MAX_DIST * float(np.linalg.norm(b - a)))
+                if 0.05 < t < 0.95 and dist <= limit:
+                    out.append(k)
+                    break
+            else:
+                continue
+            break
+    return out
+
+
+# ── public API ────────────────────────────────────────────────────────────────
+
+def extract_palette(rgb: np.ndarray, opaque: np.ndarray | None = None,
+                    max_colors: int = MAX_COLORS, upscale: float = 1.0) -> Palette:
+    """
+    rgb: (H, W, 3) uint8 sRGB.  opaque: (H, W) bool, False = transparent pixel.
+    upscale: working-size / source-size factor (anti-alias bands widen with it).
+    """
+    h, w = rgb.shape[:2]
+    if opaque is None:
+        opaque = np.ones((h, w), bool)
+    if not opaque.any():
+        raise ValueError("Image is fully transparent — nothing to vectorize.")
+
+    lab = rgb_to_lab(rgb)
+    flat = _flat_mask(lab, opaque)
+    n_opaque = int(opaque.sum())
+    flat_share = float(flat.sum()) / n_opaque
+    source = flat if flat.sum() >= max(500, 0.01 * n_opaque) else opaque
+    samples = lab[source]
+    if len(samples) > _MAX_SAMPLES:
+        rng = np.random.default_rng(0)
+        samples = samples[rng.choice(len(samples), _MAX_SAMPLES, replace=False)]
+    samples = np.ascontiguousarray(samples, dtype=np.float32)
+
+    # 1. over-cluster, 2. merge near-duplicates, drop dust, re-centre
+    k0 = int(min(_KMEANS_K, max(2, len(np.unique(samples[:20000].round(0), axis=0)))))
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.5)
+    cv2.setRNGSeed(0)
+    _, lbl, centers = cv2.kmeans(samples, k0, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
+    weights = np.bincount(lbl.ravel(), minlength=k0).astype(np.float64)
+    centers, weights = _merge_close(centers, weights, MERGE_DELTA_E)
+
+    for _ in range(3):
+        keep = weights >= _MIN_CLUSTER_SHARE * len(samples)
+        if keep.any():
+            centers, weights = centers[keep], weights[keep]
+        if len(centers) > max_colors:
+            top = np.argsort(-weights)[:max_colors]
+            centers, weights = centers[top], weights[top]
+        centers, weights = _lloyd(samples, centers)
+        merged, weights2 = _merge_close(centers, weights, MERGE_DELTA_E)
+        if len(merged) == len(centers):
+            break
+        centers, weights = merged, weights2
+
+    _, sample_dist = _nearest(samples, centers)
+    fit = float(np.mean(sample_dist <= _FIT_DELTA_E))
+    n_flat_colors = len(centers)
+    centers = _recover_missing(lab, rgb, opaque, flat, centers, max_colors)
+
+    # 3. label every opaque pixel; 4. dissolve transition bands
+    labels = _label(lab, rgb, opaque, centers, upscale)
+    dissolved = 0
+    for _ in range(3):
+        trans = _find_transitions(labels, centers)
+        if not trans or len(centers) - len(trans) < 1:
+            break
+        keep = np.setdiff1d(np.arange(len(centers)), trans)
+        centers = centers[keep]
+        labels = _label(lab, rgb, opaque, centers, upscale)
+        dissolved += len(trans)
+
+    # Re-centre each colour on its flat pixels (true ink colour, not the halo).
+    for k in range(len(centers)):
+        sel = (labels == k) & flat
+        if sel.sum() >= 20:
+            centers[k] = lab[sel].mean(0)
+
+    areas = np.bincount(labels[opaque].astype(np.int64), minlength=len(centers))
+    order = np.argsort(-areas, kind="stable")
+    remap = np.empty(len(order), np.int16)
+    remap[order] = np.arange(len(order), dtype=np.int16)
+    labels[opaque] = remap[labels[opaque]]
+    centers, areas = centers[order], areas[order]
+    nonempty = areas > 0
+    if not nonempty.all():  # drop empty entries, keep indices dense
+        dense = np.cumsum(nonempty) - 1
+        labels[opaque] = dense[labels[opaque]].astype(np.int16)
+        centers, areas = centers[nonempty], areas[nonempty]
+
+    for pure in (np.array([100.0, 0.0, 0.0], np.float32), np.array([0.0, 0.0, 0.0], np.float32)):
+        near = np.linalg.norm(centers - pure, axis=1) <= _PURE_SNAP_DELTA_E
+        centers[near] = pure
+
+    is_flat = fit >= _MIN_FIT and flat_share >= _MIN_FLAT_SHARE and len(centers) <= max_colors
+    return Palette(
+        colors_rgb=lab_to_rgb(centers.reshape(-1, 1, 3)).reshape(-1, 3),
+        colors_lab=centers,
+        labels=labels,
+        areas=areas,
+        is_flat_art=bool(is_flat),
+        stats={"fit": fit, "flat_share": flat_share, "dissolved": dissolved,
+               "recovered": len(centers) - n_flat_colors + dissolved},
+    )
+
+
+def assign_labels(rgb: np.ndarray, opaque: np.ndarray, colors_lab: np.ndarray,
+                  upscale: float) -> np.ndarray:
+    """
+    Label an image (e.g. a high-resolution crop) with an EXISTING palette —
+    same blend model and fringe clean-up as extract_palette, no palette changes.
+    """
+    lab = rgb_to_lab(rgb)
+    return _label(lab, rgb, opaque, np.asarray(colors_lab, np.float32), upscale)
+
+
+def unify_text_colours(labels: np.ndarray, colors_lab: np.ndarray, boxes,
+                       offset: tuple[float, float] = (0.0, 0.0),
+                       scale: tuple[float, float] = (1.0, 1.0)) -> np.ndarray:
+    """
+    One ink per word. Inside each detected word box, text pixels whose colours
+    belong to one similarity group (e.g. black and dark olive) all take the
+    group colour that covers most of the word, so a word is never printed half
+    black, half olive. The box's background colour (the colour along its
+    border) is excluded, so dark text on an olive background never merges into
+    it. Boxes are (x, y, w, h); `offset`/`scale` map them into this label map
+    (label px = (box px - offset) / scale) for high-resolution crops.
+    """
+    groups = _similar_groups(np.asarray(colors_lab, np.float32), _UNIFY_DELTA_E)
+    if not groups or not boxes:
+        return labels
+    out = labels.copy()
+    h, w = out.shape
+    ox, oy = offset
+    sx, sy = scale
+    for bx, by, bw, bh in boxes:
+        x0, y0 = int(np.floor((bx - ox) / sx)), int(np.floor((by - oy) / sy))
+        x1, y1 = int(np.ceil((bx + bw - ox) / sx)), int(np.ceil((by + bh - oy) / sy))
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        if x1 - x0 < 3 or y1 - y0 < 3:
+            continue
+        sub = out[y0:y1, x0:x1]
+        border = np.concatenate([sub[0], sub[-1], sub[:, 0], sub[:, -1]])
+        border = border[border >= 0]
+        bg = int(np.bincount(border).argmax()) if len(border) else -1
+        for group in groups:
+            cand = [k for k in group if k != bg]
+            if len(cand) < 2:
+                continue
+            member = np.isin(sub, cand)
+            if not member.any():
+                continue
+            counts = [int(np.count_nonzero(sub == k)) for k in cand]
+            sub[member] = cand[int(np.argmax(counts))]
+    return out
+
+
+# ── label smoothing (stair-step / jaggy edge removal) ─────────────────────────
+
+def smooth_labels(labels: np.ndarray, sigma: float) -> np.ndarray:
+    """
+    Gaussian "vote" filter on the label map: every pixel takes the label with
+    the highest blurred share in its neighbourhood. Low-resolution sources
+    upscaled to working size carry staircase edges (one source pixel = several
+    working pixels); this rounds the steps off before tracing so the tracer
+    fits a smooth curve instead of following the stairs. Features wider than
+    ~2*sigma are preserved. Transparent pixels (-1) take part as their own
+    class, so alpha edges are smoothed too.
+    """
+    if sigma <= 0:
+        return labels
+    ids = np.unique(labels)
+    if len(ids) < 2:
+        return labels
+    best = np.full(labels.shape, -1.0, np.float32)
+    out = labels.copy()
+    for k in ids:
+        score = cv2.GaussianBlur((labels == k).astype(np.float32), (0, 0), sigma)
+        better = score > best
+        out[better] = k
+        best[better] = score[better]
+    return out
+
+
+def despeckle(labels: np.ndarray, min_px: int, protect: np.ndarray | None = None) -> np.ndarray:
+    """
+    Absorb connected components smaller than min_px into the surrounding
+    colour (the label with the highest Gaussian-weighted share around them).
+    Removes leftover halo specks and JPEG dust before tracing. Components that
+    touch `protect` (e.g. detected text boxes) only need _MIN_PROTECTED_PX, so
+    full stops and the counters of small letters survive.
+    """
+    if min_px <= 1:
+        return labels
+    small = np.zeros(labels.shape, bool)
+    for k in np.unique(labels):
+        n, comp, stats, _ = cv2.connectedComponentsWithStats((labels == k).astype(np.uint8), connectivity=8)
+        area = stats[:, cv2.CC_STAT_AREA]
+        tiny = area < min_px
+        if protect is not None:
+            touches = np.bincount(comp[protect], minlength=n) > 0
+            tiny &= ~(touches & (area >= _MIN_PROTECTED_PX))
+        tiny[0] = False
+        if tiny.any():
+            small |= tiny[comp]
+    if not small.any():
+        return labels
+    sigma = max(2.0, float(np.sqrt(min_px)))
+    best = np.full(labels.shape, -1.0, np.float32)
+    out = labels.copy()
+    keep = ~small
+    for k in np.unique(labels[keep]):
+        score = cv2.GaussianBlur(((labels == k) & keep).astype(np.float32), (0, 0), sigma)
+        better = small & (score > best)
+        out[better] = k
+        best[better] = score[better]
+    return out
+
+
+_MIN_PROTECTED_PX = 3
+
+
+def restore_lost(before: np.ndarray, after: np.ndarray, min_px: int = 3) -> np.ndarray:
+    """
+    Topology guard: every connected component of `before` (>= min_px) that has
+    NO pixel of its colour left in `after` is put back. Smoothing may round a
+    feature but must never erase it — the hole of an 'e', a full stop, a thin
+    gap between letters.
+    """
+    out = after.copy()
+    for k in np.unique(before):
+        mask = (before == k).astype(np.uint8)
+        n, comp, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        if n <= 1:
+            continue
+        survived = np.bincount(comp[(after == k) & (mask > 0)], minlength=n)
+        lost = (survived == 0) & (stats[:, cv2.CC_STAT_AREA] >= min_px)
+        lost[0] = False
+        if lost.any():
+            out[lost[comp]] = k
+    return out
+
+
+def refine_labels(labels: np.ndarray, upscale: float, protect: np.ndarray | None = None) -> np.ndarray:
+    """Despeckle, smooth staircase edges, and restore any feature the smoothing erased."""
+    clean = despeckle(labels, speck_size(upscale), protect)
+    return restore_lost(clean, smooth_labels(clean, edge_sigma(upscale)), _MIN_PROTECTED_PX)
+
+
+def speck_size(upscale: float) -> int:
+    """Smallest component (working px) kept: ~1.2x1.2 source pixels."""
+    return int(max(4, round(1.5 * upscale * upscale)))
+
+
+def edge_sigma(upscale: float) -> float:
+    """Smoothing radius (working px) for a source upscaled by `upscale`."""
+    return float(np.clip(0.5 * upscale, 0.8, 2.0))
+
+
+# ── file helper used by the pipeline ──────────────────────────────────────────
+
+def analyze_image(path: str, upscale: float = 1.0) -> Palette:
+    """
+    Load an image (alpha >= ALPHA_THRESHOLD = opaque), extract its palette and
+    smooth the label map for the given working-size upscale factor.
+    """
+    from PIL import Image
+    from pipeline.imaging import ALPHA_THRESHOLD, has_transparency
+
+    with Image.open(path) as img:
+        transparent = has_transparency(img)
+        rgba = np.asarray(img.convert("RGBA"))
+    opaque = rgba[:, :, 3] >= ALPHA_THRESHOLD if transparent else np.ones(rgba.shape[:2], bool)
+    pal = extract_palette(np.ascontiguousarray(rgba[:, :, :3]), opaque, upscale=upscale)
+    pal.labels = refine_labels(pal.labels, upscale)
+    opaque = pal.labels >= 0
+    pal.areas = np.bincount(pal.labels[opaque].astype(np.int64), minlength=len(pal.colors_rgb))
+    if (pal.areas == 0).any():  # a colour smoothed/absorbed away entirely: drop it
+        keep = pal.areas > 0
+        dense = (np.cumsum(keep) - 1).astype(np.int16)
+        pal.labels[opaque] = dense[pal.labels[opaque]]
+        pal.colors_rgb, pal.colors_lab, pal.areas = pal.colors_rgb[keep], pal.colors_lab[keep], pal.areas[keep]
+    pal.stats["transparent"] = transparent
+    return pal
+
+
+def write_snapped(pal: Palette, out_png: str, *, flatten_on_white: bool = False) -> None:
+    """
+    Write the palette-snapped image. Transparent pixels stay transparent
+    (alpha 0) unless flatten_on_white is set (for tracers without alpha support).
+    """
+    from PIL import Image
+
+    rgb = pal.snapped_rgb()
+    if pal.stats.get("transparent") and not flatten_on_white:
+        alpha = np.where(pal.labels >= 0, 255, 0).astype(np.uint8)
+        Image.fromarray(np.dstack([rgb, alpha]), "RGBA").save(out_png)
+    else:
+        Image.fromarray(rgb, "RGB").save(out_png)
