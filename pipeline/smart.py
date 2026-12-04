@@ -340,7 +340,8 @@ def run(inp: SmartInput, svg_path: str, *, verify: bool = True, max_rounds: int 
         for rnd in range(max_rounds + 1):
             stats = trace(inp, candidate, details)
             rep = quality.evaluate(candidate, stats["target"], inp.palette.colors_lab,
-                                   source_rgb=source_rgb, text_boxes=inp.text_boxes, render_png=render_png)
+                                   source_rgb=source_rgb, text_boxes=inp.text_boxes, render_png=render_png,
+                                   source_px=inp.upscale)
             label = "initial" if rnd == 0 else f"repair {rnd}"
             print(f"      [{label}] {rep.summary()} | {stats['primitives']} primitives, "
                   f"{len(details)} detail regions")

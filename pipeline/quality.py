@@ -75,6 +75,10 @@ class QualityReport:
                 parts.append(f"{key.replace('_', ' ')} {m[key]}")
         if m.get("text_checked"):
             parts.append(f"text ok {m['text_checked'] - m.get('text_mismatch', 0)}/{m['text_checked']}")
+        if "source_delta_e" in m:
+            parts.append(f"vs source dE {m['source_delta_e']:.2f}")
+        if "wobble_p95" in m:
+            parts.append(f"wobble {m['wobble_p95']:.3f}px")
         return ", ".join(parts)
 
     def as_dict(self) -> dict:
@@ -282,10 +286,31 @@ def svg_complexity(svg_path: str) -> dict:
     return {"paths": paths, "nodes": nodes, "svg_kb": round(len(text.encode("utf-8")) / 1024, 1)}
 
 
+def _source_fidelity(rgba: np.ndarray, source_rgb: np.ndarray, opaque: np.ndarray, metrics: dict) -> None:
+    """
+    Colour error of the render against the SOURCE pixels (not the label map):
+    catches a vector that reshapes the artwork even when it matches the labels.
+    source_delta_e = mean CIELAB dE over opaque pixels; source_bad_pct = share
+    of opaque pixels off by more than 25 dE (a visibly wrong colour).
+    """
+    if source_rgb.shape[:2] != rgba.shape[:2] or not opaque.any():
+        return
+    from pipeline.palette import rgb_to_lab
+
+    a = rgba[..., 3:4].astype(np.float32) / 255.0
+    render = np.clip(rgba[..., :3].astype(np.float32) * a + 255.0 * (1 - a), 0, 255).astype(np.uint8)
+    d = np.linalg.norm(rgb_to_lab(render)[opaque] - rgb_to_lab(np.ascontiguousarray(source_rgb[..., :3]))[opaque], axis=1)
+    metrics["source_delta_e"] = round(float(d.mean()), 3)
+    metrics["source_bad_pct"] = round(float((d > 25).mean() * 100), 3)
+
+
 def evaluate(svg_path: str, target_labels: np.ndarray, colors_lab: np.ndarray, *,
              source_rgb: np.ndarray | None = None, text_boxes=None,
-             render_png: str | None = None) -> QualityReport:
-    """Render svg_path at the label map's size and compare (see module docstring)."""
+             render_png: str | None = None, source_px: float = 1.0) -> QualityReport:
+    """
+    Render svg_path at the label map's size and compare (see module docstring).
+    source_px: working pixels per source pixel (wobble is reported in source px).
+    """
     h, w = target_labels.shape
     rgba = render_svg(svg_path, w, h, render_png)
     render = labels_from_render(rgba, colors_lab)
@@ -305,7 +330,10 @@ def evaluate(svg_path: str, target_labels: np.ndarray, colors_lab: np.ndarray, *
     _region_checks(target_labels, render, issues, metrics)
     if source_rgb is not None:
         _text_checks(text_boxes, source_rgb, rgba, issues, metrics)
+        _source_fidelity(rgba, source_rgb, target_labels >= 0, metrics)
     metrics.update(svg_complexity(svg_path))
+    from pipeline.geometry_metrics import outline_wobble
+    metrics.update(outline_wobble(Path(svg_path).read_text(encoding="utf-8"), source_px))
     for key in ("pixel_accuracy", "mean_iou", "edge_error_px", "boundary_f1"):
         metrics[key] = round(metrics[key], 4)
 

@@ -618,11 +618,18 @@ def _recover_thin_features(labels: np.ndarray, lab: np.ndarray, centers: np.ndar
 
 
 def _label(lab: np.ndarray, rgb: np.ndarray, opaque: np.ndarray, centers: np.ndarray,
-           upscale: float) -> np.ndarray:
+           upscale: float, dissolve: bool = True) -> np.ndarray:
+    """
+    dissolve: run _dissolve_unearned. Off while the palette itself is being
+    decided — the transition-band test (_find_transitions) must see the raw
+    halo pixels, otherwise a halo colour no longer looks like a thin band and
+    survives as a duplicate ink.
+    """
     radius = int(np.clip(round(2 * upscale + 1), 3, 9))
     labels = _assign_local(lab, rgb, opaque, centers, radius)
     labels = _clean_fringe(labels, lab, rgb, centers, upscale)
-    labels = _dissolve_unearned(labels, lab, rgb, centers, upscale)
+    if dissolve:
+        labels = _dissolve_unearned(labels, lab, rgb, centers, upscale)
     labels = _recover_thin_features(labels, lab, centers, upscale)
     labels[~opaque] = -1
     return _unify_small_regions(labels, lab, centers)
@@ -798,8 +805,9 @@ def extract_palette(rgb: np.ndarray, opaque: np.ndarray | None = None,
     n_flat_colors = len(centers)
     centers = _recover_missing(lab, rgb, opaque, flat, centers, max_colors)
 
-    # 3. label every opaque pixel; 4. dissolve transition bands
-    labels = _label(lab, rgb, opaque, centers, upscale)
+    # 3. label every opaque pixel; 4. dissolve transition bands (palette decisions
+    #    are made on the labels WITHOUT the droplet clean-up, see _label)
+    labels = _label(lab, rgb, opaque, centers, upscale, dissolve=False)
     dissolved = 0
     for _ in range(3):
         trans = _find_transitions(labels, centers)
@@ -807,8 +815,9 @@ def extract_palette(rgb: np.ndarray, opaque: np.ndarray | None = None,
             break
         keep = np.setdiff1d(np.arange(len(centers)), trans)
         centers = centers[keep]
-        labels = _label(lab, rgb, opaque, centers, upscale)
+        labels = _label(lab, rgb, opaque, centers, upscale, dissolve=False)
         dissolved += len(trans)
+    labels = _label(lab, rgb, opaque, centers, upscale)    # final labels, droplets dissolved
 
     # Re-centre each colour on its flat pixels (true ink colour, not the halo).
     for k in range(len(centers)):

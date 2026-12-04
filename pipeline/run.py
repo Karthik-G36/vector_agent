@@ -258,7 +258,7 @@ def run_pipeline(img_path: Path, out_dir: Path, cfg: PipelineConfig) -> dict:
             with Image.open(source_png) as im:
                 source_rgb = np.asarray(im.convert("RGB"))
             report = quality.evaluate(str(svg_path), palette.labels, palette.colors_lab,
-                                      source_rgb=source_rgb, text_boxes=text_boxes)
+                                      source_rgb=source_rgb, text_boxes=text_boxes, source_px=work_w / orig_w)
             print(f"      Quality: {report.summary()}")
             if report.repairable():
                 print("      (the smart engine repairs such issues automatically: --engine smart)")
