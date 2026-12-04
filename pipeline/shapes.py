@@ -16,8 +16,13 @@ For every connected shape of a colour mask:
          curves) or any side deviates from its line.
        - ELLIPSE / CIRCLE: least-squares ellipse; a circle when the axes match.
   3. ACCEPT the shape only if the rasterized primitives reproduce the mask
-     (boundary error well below one pixel on average). Otherwise the shape is
-     left for Potrace.
+     (boundary error well below one pixel on average).
+  4. Otherwise, for a shape that is large and mostly straight (lettering,
+     bars, frames), fit an OUTLINE (pipeline.outline): straight lines, sharp
+     corners and smooth curves with a tolerance of about one SOURCE pixel, so
+     the serration of a poorly anti-aliased or JPEG source is not traced.
+     Accepted when no part of the shape is lost (no difference thicker than
+     about one source pixel). Everything else is left for Potrace.
 
 Coordinates: mask pixel (x, y) covers [x, x+1] x [y, y+1] in SVG user units.
 Contour points are pixel centres, which lie 0.5 px inside the true boundary;
@@ -30,6 +35,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from pipeline import outline
+
 MIN_PRIMITIVE_AREA = 120        # px — smaller shapes go to Potrace
 MAX_POLYGON_VERTICES = 32
 DP_TOLERANCE = 1.0              # corner detection (Douglas-Peucker epsilon), px
@@ -39,6 +46,20 @@ SNAP_DEGREES = 1.5              # snap sides this close to horizontal / vertical
 MIN_CORNER_TURN = 12.0          # degrees; flatter "corners" are merged away
 MAX_ATTEMPTS = 4000             # components per mask
 _SHIFT = 4                      # cv2 sub-pixel drawing precision (1/16 px)
+
+# Outline fitting (lines + corners + curves) — measured on a JPEG logo, the
+# serration of diagonal edges is 0.7-1.1 px (about 0.8 source px), so the
+# tolerance is one source pixel. Small shapes (small text) and curve-dominated
+# shapes stay with Potrace: at that scale noise and shape cannot be separated.
+OUTLINE_TOL_SOURCE_PX = 1.0     # max deviation, in source pixels
+OUTLINE_MIN_SIDE_SOURCE_PX = 40  # smallest bounding-box side, in source pixels (text
+                                 # below ~40 px cap height stays with Potrace)
+OUTLINE_MIN_LINE_SHARE = 0.5    # straight lines must make up this share of the outline
+                                # (lettering is mostly straight; illustrations are not)
+OUTLINE_MAX_THICKNESS = 1.0     # source px: a thicker difference to the mask is a lost feature
+OUTLINE_MAX_MEAN_DEV = 0.3      # px: mean boundary deviation (XOR area per outline length).
+                                # Removing serration moves edges ~0.15 px on average (max 0.27
+                                # measured); more than this reshapes the art (thin line work).
 
 
 @dataclass
@@ -257,8 +278,9 @@ def _raster(shape: tuple, fits: list[tuple[str, object, bool]]) -> np.ndarray:
     scale = 1 << _SHIFT
     for kind, geo, is_hole in sorted(fits, key=lambda f: f[2]):   # outers first
         colour = 0 if is_hole else 255
-        if kind == "polygon":
-            p = np.round((np.asarray(geo) * ss - 0.5) * scale).astype(np.int32)
+        if kind in ("polygon", "outline"):
+            poly = outline.pieces_to_poly(geo) if kind == "outline" else np.asarray(geo)
+            p = np.round((poly * ss - 0.5) * scale).astype(np.int32)
             cv2.fillPoly(img, [p], colour, lineType=cv2.LINE_8, shift=_SHIFT)
         else:
             cx, cy, rx, ry, ang = geo
@@ -271,11 +293,67 @@ def _raster(shape: tuple, fits: list[tuple[str, object, bool]]) -> np.ndarray:
 
 # ── public API ────────────────────────────────────────────────────────────────
 
-def fit_component(comp_mask: np.ndarray, corner_tol: float) -> tuple[str, list[tuple[str, object, bool]]] | None:
+def fit_component(comp_mask: np.ndarray, corner_tol: float,
+                  px_scale: float = 1.0) -> tuple[str, list[tuple[str, object, bool]]] | None:
     """
-    Fit primitives to ONE connected shape (bool array, tight crop with a 1 px
-    margin). Returns (kind, fits) or None when the shape is not geometric.
+    Fit ONE connected shape (bool array, tight crop with a 1 px margin):
+    exact primitives if it is geometric, otherwise an outline of lines,
+    corners and curves if it is large and mostly straight. px_scale: mask
+    pixels per source pixel. Returns (kind, fits) or None (left for Potrace).
     """
+    return _fit_primitives(comp_mask, corner_tol) or _fit_outline(comp_mask, px_scale)
+
+
+def _fit_outline(comp_mask: np.ndarray, px_scale: float) -> tuple[str, list] | None:
+    """Lines + corners + curves (pipeline.outline), accepted only if nothing is lost."""
+    mask = comp_mask > 0
+    h, w = mask.shape
+    if min(h, w) - 4 < OUTLINE_MIN_SIDE_SOURCE_PX * px_scale:
+        return None                               # small text: noise and shape are inseparable
+    tol = max(1.0, OUTLINE_TOL_SOURCE_PX * px_scale)
+    # ...but never more than a quarter of the stroke width: a thin outline
+    # stroke would otherwise drift by half its width.
+    stroke = 2.0 * float(cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 3).max())
+    tol = min(tol, max(0.75, 0.25 * stroke))
+    min_line = max(6.0, 5.0 * px_scale)
+    fits, line_len, total_len = [], 0.0, 0.0
+    try:
+        for pts, is_hole in outline.boundary_contours(mask):
+            # A small contour (a letter counter, a dot) must not be fitted with a
+            # tolerance comparable to its own size: it would collapse.
+            side = float(min(np.ptp(pts[:, 0]), np.ptp(pts[:, 1])))
+            pieces, st = outline.fit_contour(pts, min(tol, max(0.5, side / 6.0)), min_line)
+            if not pieces:
+                return None
+            fits.append(("outline", pieces, is_hole))
+            line_len += st["line_len"]
+            total_len += st["total_len"]
+    except (ValueError, IndexError, np.linalg.LinAlgError):
+        return None                               # degenerate contour: Potrace handles it
+    if not fits or line_len < OUTLINE_MIN_LINE_SHARE * total_len:
+        return None                               # curve-dominated: Potrace's curves are fine
+    raster = _raster(mask.shape, fits)
+    xor = raster ^ mask
+    if xor.sum() > OUTLINE_MAX_MEAN_DEV * total_len:
+        return None
+    # Every hole must stay open (at least half of it) — a thin counter is not
+    # caught by the thickness test below.
+    nh, holes = cv2.connectedComponents((~mask).astype(np.uint8), connectivity=4)
+    for hid in range(1, nh):
+        hole = holes == hid
+        if hole[0].any() or hole[-1].any() or hole[:, 0].any() or hole[:, -1].any():
+            continue                              # the outside, not a hole
+        if np.count_nonzero(hole & ~raster) < 0.5 * np.count_nonzero(hole):
+            return None
+    if xor.any():
+        thickness = cv2.distanceTransform(xor.astype(np.uint8), cv2.DIST_L2, 3).max()
+        if thickness > OUTLINE_MAX_THICKNESS * px_scale + 0.5:
+            return None                           # a dot, notch or spur would be lost
+    return "outline", fits
+
+
+def _fit_primitives(comp_mask: np.ndarray, corner_tol: float) -> tuple[str, list[tuple[str, object, bool]]] | None:
+    """Exact polygons / circles / ellipses for a geometric shape, or None."""
     m = comp_mask.astype(np.uint8)
     contours, hierarchy = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
     if hierarchy is None:
@@ -316,11 +394,13 @@ def fit_component(comp_mask: np.ndarray, corner_tol: float) -> tuple[str, list[t
 
 
 def extract_primitives(mask: np.ndarray, corner_tol: float = 1.25,
-                       min_area: int = MIN_PRIMITIVE_AREA) -> tuple[list[Primitive], np.ndarray]:
+                       min_area: int = MIN_PRIMITIVE_AREA,
+                       px_scale: float = 1.0) -> tuple[list[Primitive], np.ndarray]:
     """
-    Replace geometric shapes of a boolean mask by exact primitives.
-    Returns (primitives, remaining_mask) — the remaining mask (shapes that are
-    not geometric) is traced with Potrace as usual.
+    Replace geometric shapes of a boolean mask by exact primitives, and large
+    mostly-straight shapes by fitted outlines. px_scale: mask pixels per
+    source pixel. Returns (primitives, remaining_mask) — the remaining mask is
+    traced with Potrace as usual.
     """
     mask = np.asarray(mask, bool)
     n, comp, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
@@ -340,12 +420,14 @@ def extract_primitives(mask: np.ndarray, corner_tol: float = 1.25,
         x1, y1 = min(w_img, x + w + 1), min(h_img, y + h + 1)
         sub = comp[y0:y1, x0:x1] == c
         sub = np.pad(sub, 1)
-        fit = fit_component(sub, corner_tol)
+        fit = fit_component(sub, corner_tol, px_scale)
         if fit is None:
             continue
         kind, fits = fit
         ox, oy = x0 - 1, y0 - 1
-        d = " ".join(_poly_d(g, ox, oy) if k == "polygon" else _ellipse_d(g, ox, oy) for k, g, _ in fits)
+        d = " ".join(_poly_d(g, ox, oy) if k == "polygon"
+                     else outline.pieces_to_d(g, ox, oy) if k == "outline"
+                     else _ellipse_d(g, ox, oy) for k, g, _ in fits)
         prims.append(Primitive(kind, d, (x, y, w, h)))
         remaining[y0:y1, x0:x1] &= ~(comp[y0:y1, x0:x1] == c)
     return prims, remaining

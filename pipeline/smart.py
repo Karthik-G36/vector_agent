@@ -222,12 +222,14 @@ def _paths_xml(groups, prefix: str | None) -> list[str]:
 
 def _trace_mask(mask: np.ndarray, turdsize: int, corner_tol: float, prefix: str | None, *,
                 alphamax: float = POTRACE_ALPHAMAX,
-                opttolerance: float = POTRACE_OPTTOLERANCE) -> tuple[list[str], dict]:
+                opttolerance: float = POTRACE_OPTTOLERANCE,
+                px_scale: float = 1.0) -> tuple[list[str], dict]:
+    """px_scale: mask pixels per SOURCE pixel (sets the outline-fitting tolerance)."""
     stats = {"primitives": 0, "kinds": {}}
     parts: list[str] = []
     rest = mask
     if USE_PRIMITIVES:
-        prims, rest = extract_primitives(mask, corner_tol)
+        prims, rest = extract_primitives(mask, corner_tol, px_scale=px_scale)
         for p in prims:
             parts += _paths_xml([(None, [p.d])], prefix)
             stats["kinds"][p.kind] = stats["kinds"].get(p.kind, 0) + 1
@@ -277,7 +279,7 @@ def trace(inp: SmartInput, svg_path: str, details: list[DetailRegion]) -> dict:
             parts.append(f'<path d="M0,0 H{w} V{h} H0 Z"/>')   # painted as the background rect
         else:
             mask = (labels >= i) & ~cut
-            p, s = _trace_mask(mask, POTRACE_TURDSIZE, corner_tol, None)
+            p, s = _trace_mask(mask, POTRACE_TURDSIZE, corner_tol, None, px_scale=inp.upscale)
             parts += p
             stats["primitives"] += s["primitives"]
             for k, v in s["kinds"].items():
@@ -294,9 +296,12 @@ def trace(inp: SmartInput, svg_path: str, details: list[DetailRegion]) -> dict:
             is_text = "text" in c.region.reason.split("+")
             p, s = _trace_mask(cmask, c.region.turdsize, corner_tol, prefix,
                                alphamax=0.75 if is_text else POTRACE_ALPHAMAX,
-                               opttolerance=0.10 if is_text else POTRACE_OPTTOLERANCE)
+                               opttolerance=0.10 if is_text else POTRACE_OPTTOLERANCE,
+                               px_scale=inp.upscale / c.sx)
             parts += p
             stats["primitives"] += s["primitives"]
+            for k, v in s["kinds"].items():
+                stats["kinds"][k] = stats["kinds"].get(k, 0) + v
         if not parts:
             continue
         segments.append({

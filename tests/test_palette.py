@@ -10,8 +10,9 @@ import numpy as np
 from PIL import Image
 
 from helpers import GREY, NAVY, WHITE, YELLOW, antialiased, jpeg
-from pipeline.palette import (assign_labels, despeckle, edge_sigma, extract_palette, refine_labels,
-                              restore_lost, rgb_to_lab, smooth_labels, speck_size, unify_text_colours)
+from pipeline.palette import (_dissolve_unearned, assign_labels, despeckle, edge_sigma, extract_palette,
+                              refine_labels, restore_lost, rgb_to_lab, smooth_labels, speck_size,
+                              unify_text_colours)
 
 
 def _nearest_index(palette, colour):
@@ -107,6 +108,18 @@ class PaletteTests(unittest.TestCase):
         dots = cv2.connectedComponents((labels[425:460] == navy).astype(np.uint8))[0] - 1
         self.assertEqual(dots, 6)
         self.assertTrue(all(labels[212, 2 * x + 30] == white for x in range(20, 380, 60)))
+
+    def test_component_without_established_neighbour_is_kept(self):
+        """A speck surrounded only by another speck colour has no absorber: kept, no crash."""
+        colors_lab = rgb_to_lab(np.array([[[255, 255, 255]], [[40, 40, 100]], [[200, 40, 40]]], np.uint8)).reshape(-1, 3)
+        labels = np.zeros((40, 40), np.int16)
+        labels[18:23, 18:23] = 2                       # tiny red patch (not an established ink)...
+        labels[20, 20] = 1                             # ...with a navy speck inside it
+        rgb = np.full((40, 40, 3), 255, np.uint8)
+        rgb[labels == 2] = (200, 40, 40)
+        rgb[labels == 1] = (40, 40, 100)
+        out = _dissolve_unearned(labels, rgb_to_lab(rgb), rgb, colors_lab, 1.0)
+        self.assertEqual(int(out[20, 20]), 1)
 
     def test_small_text_is_not_erased_by_its_background(self):
         """Regression: dark-olive label text between two palette inks must not turn white."""

@@ -25,6 +25,25 @@ def _numbers(d):
     return [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", d)]
 
 
+def _serrated(mask, seed=3):
+    """
+    Move the left and right edge of rows by -1 / +1 px (15 % each): serrated
+    edges with ~0.6 px rms, i.e. ~0.3 source px at 2 px per source pixel —
+    what a poorly anti-aliased JPEG logo measured.
+    """
+    rng = np.random.default_rng(seed)
+    out = mask.copy()
+    for y in range(mask.shape[0]):
+        xs = np.flatnonzero(mask[y])
+        if len(xs) < 4:
+            continue
+        x0, x1 = (xs[0] + int(rng.choice([-1, 0, 1], p=[0.15, 0.7, 0.15])),
+                  xs[-1] + int(rng.choice([-1, 0, 1], p=[0.15, 0.7, 0.15])))
+        out[y] = False
+        out[y, x0:x1 + 1] = True
+    return out
+
+
 class ShapeTests(unittest.TestCase):
     def assertPolygon(self, draw_fn, expected_vertices, tol=0.35):
         prims, rest = _fit(draw_fn)
@@ -66,10 +85,43 @@ class ShapeTests(unittest.TestCase):
         prims, _ = _fit(lambda d, s: d.ellipse([10 * s, 40 * s, 150 * s, 110 * s], fill=255))
         self.assertEqual(prims[0].kind, "ellipse")
 
-    def test_rounded_rectangle_stays_a_curve(self):
+    def test_rounded_rectangle_keeps_round_corners(self):
+        """Straight sides become lines; the rounded corners stay curves, never sharp corners."""
         prims, rest = _fit(lambda d, s: d.rounded_rectangle([20 * s, 30 * s, 140 * s, 130 * s], radius=18 * s, fill=255))
+        self.assertEqual(len(prims), 1)
+        self.assertEqual(prims[0].kind, "outline")
+        self.assertEqual(int(rest.sum()), 0)
+        self.assertEqual(prims[0].d.count("L"), 4)
+        self.assertGreaterEqual(prims[0].d.count("C"), 4)
+        pts = np.array(_numbers(prims[0].d)).reshape(-1, 2)
+        for corner in [(20, 30), (140, 30), (140, 130), (20, 130)]:
+            self.assertGreater(np.min(np.linalg.norm(pts - np.array(corner), axis=1)), 3.0)
+
+    def test_serrated_slanted_stroke_becomes_straight_lines(self):
+        """
+        A slanted stroke whose edges are serrated by +-1 px (poor anti-aliasing,
+        JPEG) is four straight lines with sharp corners, not a wiggly trace.
+        """
+        corners = [(60, 280), (124, 280), (264, 40), (200, 40)]     # drawn at 2 px per source px
+        mask = _serrated(binary_shape(lambda d, s: d.polygon([(x * s, y * s) for x, y in corners], fill=255),
+                                      size=(320, 320)))
+        prims, rest = extract_primitives(mask, px_scale=2.0)
+        self.assertEqual(len(prims), 1)
+        self.assertEqual(prims[0].kind, "outline")
+        self.assertEqual(int(rest.sum()), 0)
+        self.assertEqual(prims[0].d.count("L"), 4)
+        self.assertEqual(prims[0].d.count("C"), 0)
+        pts = np.array(_numbers(prims[0].d)).reshape(-1, 2)
+        for v in corners:
+            self.assertLess(np.min(np.linalg.norm(pts - np.array(v), axis=1)), 2.0, f"corner {v} missing")
+
+    def test_small_serrated_shape_is_left_to_potrace(self):
+        """Below the size gate (small text) noise and shape cannot be separated: Potrace traces it."""
+        mask = _serrated(binary_shape(lambda d, s: d.polygon([(20 * s, 60 * s), (30 * s, 60 * s),
+                                                              (44 * s, 10 * s), (34 * s, 10 * s)], fill=255)))
+        prims, rest = extract_primitives(mask, px_scale=1.0)
         self.assertEqual(prims, [])
-        self.assertGreater(int(rest.sum()), 0)
+        self.assertEqual(int(rest.sum()), int(mask.sum()))
 
     def test_organic_blob_stays_a_curve(self):
         prims, _ = _fit(lambda d, s: (d.ellipse([20 * s, 10 * s, 120 * s, 80 * s], fill=255),

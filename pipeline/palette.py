@@ -86,6 +86,7 @@ _SANDWICH_SHARE = 0.25     # each neighbour must touch this share of the band's 
 # a JPEG logo: droplets -20..+3 dE per pixel, real features +57..+78.
 _EARN_BETA = 10.0            # dE per boundary edge, per SOURCE pixel of edge length
 _EARN_MAX_SOURCE_PX = 100    # only components up to this many source pixels are tested
+_EARN_MIN_BORDER_SHARE = 0.2 # a colour must make up this share of the border to absorb it
 
 # Region colour consistency (see _unify_small_regions): a small connected
 # shape — a letter, an icon — made of two SIMILAR palette colours is one ink
@@ -473,6 +474,10 @@ def _dissolve_unearned(labels: np.ndarray, lab: np.ndarray, rgb: np.ndarray,
     k3 = np.ones((3, 3), np.uint8)
     h, w = labels.shape
     out = labels.copy()
+    areas = np.bincount(labels[labels >= 0].astype(np.int64), minlength=k_count)
+    # Smallest first, across all colours: a one-pixel speck of a stray colour
+    # must dissolve before a droplet next to it can merge INTO it.
+    small = []
     for k in range(k_count):
         n, comp, stats, _ = cv2.connectedComponentsWithStats((labels == k).astype(np.uint8), connectivity=8)
         for i in np.flatnonzero(stats[:, cv2.CC_STAT_AREA] <= max_area):
@@ -480,25 +485,37 @@ def _dissolve_unearned(labels: np.ndarray, lab: np.ndarray, rgb: np.ndarray,
                 continue
             x, y, bw, bh = (int(v) for v in stats[i, :4])
             x0, y0, x1, y1 = max(0, x - 1), max(0, y - 1), min(w, x + bw + 1), min(h, y + bh + 1)
-            win = out[y0:y1, x0:x1]
-            m = (comp[y0:y1, x0:x1] == i) & (win == k)
-            if not m.any():
-                continue
-            ring = cv2.dilate(m.astype(np.uint8), k3).astype(bool) & ~m
-            nb = win[ring]
-            cand = [int(v) for v in np.unique(nb[(nb >= 0) & (nb != k)])]
-            if not cand:
-                continue
-            p_lab = lab[y0:y1, x0:x1][m].astype(np.float32)
-            p_rgb = rgb[y0:y1, x0:x1][m].astype(np.float32)
-            keep = _label_costs(p_lab, p_rgb, [k] + cand, centers, centers_rgb)[:, 0]
-            merge = _label_costs(p_lab, p_rgb, cand, centers, centers_rgb)
-            trial = win.copy()
-            trial[m] = np.asarray(cand, np.int16)[np.argmin(merge, axis=1)]
-            e_keep = float(keep.sum()) + beta * _boundary_edges(win)
-            e_dissolve = float(merge.min(axis=1).sum()) + beta * _boundary_edges(trial)
-            if e_dissolve < e_keep:
-                win[...] = trial
+            small.append((int(stats[i, cv2.CC_STAT_AREA]), k, x0, y0, x1, y1, comp[y0:y1, x0:x1] == i))
+    small.sort(key=lambda c: c[0])
+    for _, k, x0, y0, x1, y1, own in small:
+        win = out[y0:y1, x0:x1]
+        m = own & (win == k)
+        if not m.any():
+            continue
+        ring = cv2.dilate(m.astype(np.uint8), k3).astype(bool) & ~m
+        nb = win[ring]
+        nb = nb[(nb >= 0) & (nb != k)]
+        if not len(nb):
+            continue
+        # Only established inks that really surround the component can absorb
+        # it — not a stray pixel that happens to touch it, and not a palette
+        # entry that exists only in a few blended pixels (the counter of a tiny
+        # letter, blurred into a mix of two inks).
+        ids, counts = np.unique(nb, return_counts=True)
+        cand = [int(v) for v, c in zip(ids, counts)
+                if c >= _EARN_MIN_BORDER_SHARE * len(nb) and areas[v] >= max_area]
+        if not cand:
+            continue
+        p_lab = lab[y0:y1, x0:x1][m].astype(np.float32)
+        p_rgb = rgb[y0:y1, x0:x1][m].astype(np.float32)
+        keep = _label_costs(p_lab, p_rgb, [k] + cand, centers, centers_rgb)[:, 0]
+        merge = _label_costs(p_lab, p_rgb, cand, centers, centers_rgb)
+        trial = win.copy()
+        trial[m] = np.asarray(cand, np.int16)[np.argmin(merge, axis=1)]
+        e_keep = float(keep.sum()) + beta * _boundary_edges(win)
+        e_dissolve = float(merge.min(axis=1).sum()) + beta * _boundary_edges(trial)
+        if e_dissolve < e_keep:
+            win[...] = trial
     return out
 
 
