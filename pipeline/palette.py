@@ -30,6 +30,9 @@ Approach (CIELAB, perceptual distances)
 4. Dissolve palette entries that are thin bands (no solid body) and either
    lie between two neighbouring colours (a halo band) or match the lightness
    of a larger neighbour while differing mostly in hue (JPEG chroma bleed).
+   Small components must "earn their place": a component is dissolved when
+   the colour error it removes is smaller than the cost of its outline
+   (JPEG droplets go, full stops and letter counters stay).
 5. (analyze_image) Absorb specks and smooth staircase edges on the label map.
 
 `is_flat_art` tells callers whether snapping the image to this palette is
@@ -74,6 +77,15 @@ _ANCHOR_DELTA_E = 6.0
 _FRINGE_MAX_RESID = 12.0   # mean blend residual (dE) for a halo band
 _FRINGE_MARGIN = 4.0       # blend must explain the band nearly as well as its own colour
 _SANDWICH_SHARE = 0.25     # each neighbour must touch this share of the band's pixels
+
+# "Earn your place" (see _dissolve_unearned): a small component is kept only if
+# the colour error it removes outweighs the boundary it adds — a Potts energy
+# (colour error + beta * boundary length) evaluated for dissolving the whole
+# component. JPEG droplets (colour noise at an edge) remove almost no error and
+# dissolve; a full stop or a letter counter removes a lot and stays. Measured on
+# a JPEG logo: droplets -20..+3 dE per pixel, real features +57..+78.
+_EARN_BETA = 10.0            # dE per boundary edge, per SOURCE pixel of edge length
+_EARN_MAX_SOURCE_PX = 100    # only components up to this many source pixels are tested
 
 # Region colour consistency (see _unify_small_regions): a small connected
 # shape — a letter, an icon — made of two SIMILAR palette colours is one ink
@@ -402,6 +414,94 @@ def _clean_fringe(labels: np.ndarray, lab: np.ndarray, rgb: np.ndarray,
     return out
 
 
+def _label_costs(p_lab: np.ndarray, p_rgb: np.ndarray, cand: list[int],
+                 centers: np.ndarray, centers_rgb: np.ndarray) -> np.ndarray:
+    """
+    (N, len(cand)) cost of each pixel TAKING each candidate label: the residual
+    of its best explanation in which it is at least half that colour — the
+    colour itself, or an anti-aliased blend with another candidate (t <= 0.5,
+    with ringing overshoot on the own side). Chroma counts half: JPEG stores
+    chroma at half resolution, so colour noise at edges is mostly chroma.
+    """
+    weight = np.array([1.0, _SHADOW_CHROMA_WEIGHT, _SHADOW_CHROMA_WEIGHT], np.float32)
+    cost = np.empty((len(p_lab), len(cand)), np.float32)
+    for a, ka in enumerate(cand):
+        best = np.linalg.norm((p_lab - centers[ka]) * weight, axis=1)
+        for kb in cand:
+            if kb == ka:
+                continue
+            ab = centers_rgb[kb] - centers_rgb[ka]
+            denom = float(ab @ ab)
+            if denom == 0:
+                continue
+            tt = np.clip((p_rgb - centers_rgb[ka]) @ ab / denom, -_OVERSHOOT, 0.5)
+            blend = np.clip(centers_rgb[ka][None, :] + tt[:, None] * ab[None, :], 0, 255)
+            best = np.minimum(best, np.linalg.norm((p_lab - _rgb_f_to_lab(blend)) * weight, axis=1))
+        cost[:, a] = best
+    return cost
+
+
+def _boundary_edges(win: np.ndarray) -> int:
+    """Number of 4-neighbour pixel pairs with different labels."""
+    return int((win[:, 1:] != win[:, :-1]).sum() + (win[1:] != win[:-1]).sum())
+
+
+def _dissolve_unearned(labels: np.ndarray, lab: np.ndarray, rgb: np.ndarray,
+                       centers: np.ndarray, upscale: float) -> np.ndarray:
+    """
+    Dissolve small components that do not earn their place.
+
+    For every component up to _EARN_MAX_SOURCE_PX source pixels, compare the
+    energy  E = sum(colour cost of each pixel's label) + beta * boundary edges
+    of keeping it with the energy of dissolving it, where each of its pixels
+    takes the neighbouring label that explains it best (as a colour or an edge
+    blend of two neighbours). Dissolve when that is cheaper.
+
+    A JPEG droplet — a grey speck where navy text meets white — is explained
+    as well by a navy/white edge blend, so dissolving it costs almost nothing
+    and saves its whole outline. A full stop, an umlaut or a letter counter
+    contrasts strongly with its surroundings; removing it would cost far more
+    colour error than its outline costs, so it stays. Unlike an area threshold,
+    the decision depends on contrast, not only on size.
+    """
+    k_count = len(centers)
+    if k_count < 2:
+        return labels
+    beta = _EARN_BETA * upscale                    # boundary length grows with upscale
+    max_area = int(_EARN_MAX_SOURCE_PX * upscale * upscale)
+    centers_rgb = _lab_to_rgb_f(centers)
+    k3 = np.ones((3, 3), np.uint8)
+    h, w = labels.shape
+    out = labels.copy()
+    for k in range(k_count):
+        n, comp, stats, _ = cv2.connectedComponentsWithStats((labels == k).astype(np.uint8), connectivity=8)
+        for i in np.flatnonzero(stats[:, cv2.CC_STAT_AREA] <= max_area):
+            if i == 0:
+                continue
+            x, y, bw, bh = (int(v) for v in stats[i, :4])
+            x0, y0, x1, y1 = max(0, x - 1), max(0, y - 1), min(w, x + bw + 1), min(h, y + bh + 1)
+            win = out[y0:y1, x0:x1]
+            m = (comp[y0:y1, x0:x1] == i) & (win == k)
+            if not m.any():
+                continue
+            ring = cv2.dilate(m.astype(np.uint8), k3).astype(bool) & ~m
+            nb = win[ring]
+            cand = [int(v) for v in np.unique(nb[(nb >= 0) & (nb != k)])]
+            if not cand:
+                continue
+            p_lab = lab[y0:y1, x0:x1][m].astype(np.float32)
+            p_rgb = rgb[y0:y1, x0:x1][m].astype(np.float32)
+            keep = _label_costs(p_lab, p_rgb, [k] + cand, centers, centers_rgb)[:, 0]
+            merge = _label_costs(p_lab, p_rgb, cand, centers, centers_rgb)
+            trial = win.copy()
+            trial[m] = np.asarray(cand, np.int16)[np.argmin(merge, axis=1)]
+            e_keep = float(keep.sum()) + beta * _boundary_edges(win)
+            e_dissolve = float(merge.min(axis=1).sum()) + beta * _boundary_edges(trial)
+            if e_dissolve < e_keep:
+                win[...] = trial
+    return out
+
+
 def _similar_groups(centers: np.ndarray, threshold: float) -> list[list[int]]:
     """Groups of palette colours connected by distances below threshold."""
     k_count = len(centers)
@@ -505,6 +605,7 @@ def _label(lab: np.ndarray, rgb: np.ndarray, opaque: np.ndarray, centers: np.nda
     radius = int(np.clip(round(2 * upscale + 1), 3, 9))
     labels = _assign_local(lab, rgb, opaque, centers, radius)
     labels = _clean_fringe(labels, lab, rgb, centers, upscale)
+    labels = _dissolve_unearned(labels, lab, rgb, centers, upscale)
     labels = _recover_thin_features(labels, lab, centers, upscale)
     labels[~opaque] = -1
     return _unify_small_regions(labels, lab, centers)

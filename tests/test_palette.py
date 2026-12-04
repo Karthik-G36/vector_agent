@@ -5,6 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import unittest
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -81,6 +82,31 @@ class PaletteTests(unittest.TestCase):
         pal = extract_palette(np.ascontiguousarray(rgba[:, :, :3]), rgba[:, :, 3] >= 128)
         self.assertEqual(len(pal.colors_rgb), 1)
         self.assertTrue((pal.labels == -1).any())
+
+    def test_droplets_dissolve_but_small_features_stay(self):
+        """
+        JPEG droplets (desaturated navy/white blends that match the grey ink)
+        stuck to navy letters are dissolved; full stops and letter counters,
+        which contrast strongly with their surroundings, are kept.
+        """
+        grey_ink, droplet = (105, 105, 105), (100, 100, 115)
+
+        def draw(d, s):
+            d.rectangle([0, 280 * s, 400 * s, 296 * s], fill=grey_ink)              # grey is a real ink
+            for x in range(20, 380, 60):
+                d.rectangle([x * s, 40 * s, (x + 30) * s, 200 * s], fill=NAVY)      # letter stem
+                d.ellipse([(x + 8) * s, 215 * s, (x + 20) * s, 227 * s], fill=NAVY)  # full stop
+                d.rectangle([(x + 12) * s, 100 * s, (x + 18) * s, 112 * s], fill=WHITE)  # counter
+                for y in (60, 130, 170):                                            # droplets on the edge
+                    d.ellipse([(x + 28) * s, y * s, (x + 33) * s, (y + 4) * s], fill=droplet)
+        img = jpeg(antialiased(draw, (400, 300), WHITE + (255,)), 70).resize((800, 600), Image.LANCZOS)
+        pal = extract_palette(np.asarray(img), upscale=2.0)
+        labels = refine_labels(pal.labels, 2.0)
+        grey, navy, white = (_nearest_index(pal, c) for c in (grey_ink, NAVY, WHITE))
+        self.assertEqual(int((labels[60:470] == grey).sum()), 0)
+        dots = cv2.connectedComponents((labels[425:460] == navy).astype(np.uint8))[0] - 1
+        self.assertEqual(dots, 6)
+        self.assertTrue(all(labels[212, 2 * x + 30] == white for x in range(20, 380, 60)))
 
     def test_small_text_is_not_erased_by_its_background(self):
         """Regression: dark-olive label text between two palette inks must not turn white."""
