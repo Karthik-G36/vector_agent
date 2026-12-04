@@ -237,7 +237,9 @@ POTRACE_ALPHAMAX = 1.0    # corner threshold (0 = all corners sharp, 1.33 = no c
 POTRACE_OPTTOLERANCE = 0.2
 
 
-def _trace_with_potrace(mask_png: str, output_svg: str, turdsize: int = POTRACE_TURDSIZE) -> None:
+def _trace_with_potrace(mask_png: str, output_svg: str, turdsize: int = POTRACE_TURDSIZE,
+                        alphamax: float = POTRACE_ALPHAMAX,
+                        opttolerance: float = POTRACE_OPTTOLERANCE) -> None:
     # Potrace on Windows only accepts PNM/BMP — convert PNG to BMP first.
     bmp_path = Path(mask_png).with_suffix(".bmp")
     try:
@@ -250,8 +252,8 @@ def _trace_with_potrace(mask_png: str, output_svg: str, turdsize: int = POTRACE_
                 str(bmp_path),
                 "--svg",
                 "--turdsize", str(int(turdsize)),
-                "--alphamax", str(POTRACE_ALPHAMAX),
-                "--opttolerance", str(POTRACE_OPTTOLERANCE),
+                "--alphamax", str(min(1.33, max(0.0, float(alphamax)))),
+                "--opttolerance", str(float(max(0.0, opttolerance))),
                 "-o", output_svg,
             ],
             capture_output=True,
@@ -320,14 +322,15 @@ def _trace_with_opencv(mask_png: str, output_svg: str) -> None:
 
 
 def trace_mask_to_svg(mask_png: str, output_svg: str, turdsize: int = POTRACE_TURDSIZE,
-                      quiet: bool = False) -> None:
+                      quiet: bool = False, *, alphamax: float = POTRACE_ALPHAMAX,
+                      opttolerance: float = POTRACE_OPTTOLERANCE) -> None:
     """
     Trace a binary mask (black=segment, white=background) to SVG.
     Uses Potrace if on PATH (fast, smooth Bezier curves).
     Falls back to OpenCV contour tracing (polygon paths, no external binary needed).
     """
     if _potrace_exe():
-        _trace_with_potrace(mask_png, output_svg, turdsize)
+        _trace_with_potrace(mask_png, output_svg, turdsize, alphamax, opttolerance)
         if not quiet:
             print(f"      [potrace] traced {Path(mask_png).name}")
     else:
@@ -336,7 +339,9 @@ def trace_mask_to_svg(mask_png: str, output_svg: str, turdsize: int = POTRACE_TU
             print(f"      [opencv]  traced {Path(mask_png).name}")
 
 
-def trace_mask_array(mask, turdsize: int = POTRACE_TURDSIZE) -> list[tuple[str | None, list[str]]]:
+def trace_mask_array(mask, turdsize: int = POTRACE_TURDSIZE, *,
+                     alphamax: float = POTRACE_ALPHAMAX,
+                     opttolerance: float = POTRACE_OPTTOLERANCE) -> list[tuple[str | None, list[str]]]:
     """
     Trace a boolean mask (True = shape) and return path groups
     [(transform_or_None, [d, ...]), ...] in the mask's pixel coordinates.
@@ -351,7 +356,8 @@ def trace_mask_array(mask, turdsize: int = POTRACE_TURDSIZE) -> list[tuple[str |
         svg = Path(tmp) / "mask.svg"
         Image.fromarray(np.where(mask, 0, 255).astype(np.uint8)).save(png)
         try:
-            trace_mask_to_svg(str(png), str(svg), turdsize=turdsize, quiet=True)
+            trace_mask_to_svg(str(png), str(svg), turdsize=turdsize, quiet=True,
+                              alphamax=alphamax, opttolerance=opttolerance)
         except RuntimeError:
             return []   # nothing traceable (all specks)
         return read_path_groups(svg.read_text(encoding="utf-8"))

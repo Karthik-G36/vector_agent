@@ -7,7 +7,8 @@ was traced:
 
   pixel_accuracy   share of pixels with the right colour
   mean_iou         mean per-colour intersection-over-union
-  edge_error_px    mean distance from each source edge to the nearest rendered edge
+  edge_error_px    symmetric mean distance between source and rendered edges
+  boundary_f1      symmetric edge agreement within a small pixel tolerance
   missing          source regions (letters, dots, shapes) absent from the render
   distorted        regions present but badly reproduced
   lost_holes       counters / holes that were filled in (the inside of an 'e')
@@ -67,7 +68,8 @@ class QualityReport:
     def summary(self) -> str:
         m = self.metrics
         parts = [f"score {self.score:.1f}", f"accuracy {m.get('pixel_accuracy', 0) * 100:.2f}%",
-                 f"edge error {m.get('edge_error_px', 0):.2f}px"]
+                 f"edge error {m.get('edge_error_px', 0):.2f}px",
+                 f"boundary F1 {m.get('boundary_f1', 0):.3f}"]
         for key in ("missing", "distorted", "lost_holes", "text_mismatch"):
             if m.get(key):
                 parts.append(f"{key.replace('_', ' ')} {m[key]}")
@@ -128,6 +130,43 @@ def _boundaries(labels: np.ndarray) -> np.ndarray:
     b[:, :-1] |= labels[:, :-1] != labels[:, 1:]
     b[:-1, :] |= labels[:-1, :] != labels[1:, :]
     return b
+
+
+def _boundary_checks(target: np.ndarray, render: np.ndarray, issues: list[Issue], metrics: dict,
+                     tolerance: float = 1.5) -> None:
+    """Measure missing and extra edges, and locate substantial local errors."""
+    target_edges, render_edges = _boundaries(target), _boundaries(render)
+    if not target_edges.any() and not render_edges.any():
+        metrics.update(edge_error_px=0.0, boundary_f1=1.0)
+        return
+    if not target_edges.any() or not render_edges.any():
+        metrics.update(edge_error_px=10.0, boundary_f1=0.0)
+        return
+
+    dist_to_render = cv2.distanceTransform((~render_edges).astype(np.uint8), cv2.DIST_L2, 3)
+    dist_to_target = cv2.distanceTransform((~target_edges).astype(np.uint8), cv2.DIST_L2, 3)
+    forward, backward = dist_to_render[target_edges], dist_to_target[render_edges]
+    precision = float(np.mean(backward <= tolerance))
+    recall = float(np.mean(forward <= tolerance))
+    metrics["boundary_f1"] = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    metrics["edge_error_px"] = float((np.clip(forward, 0, 10).mean()
+                                      + np.clip(backward, 0, 10).mean()) / 2)
+
+    # Cluster contour pixels without a nearby counterpart into local repair regions.
+    errors = ((target_edges & (dist_to_render > tolerance + 0.5))
+              | (render_edges & (dist_to_target > tolerance + 0.5)))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(errors.astype(np.uint8), connectivity=8)
+    found = []
+    for component in range(1, count):
+        area = int(stats[component, cv2.CC_STAT_AREA])
+        if area < 12:
+            continue
+        bbox = tuple(int(v) for v in stats[component, :4])
+        found.append(Issue("boundary_mismatch", bbox, "medium",
+                           f"{area} contour pixels are more than {tolerance + 0.5:.1f}px from the reference",
+                           area=area))
+    found.sort(key=lambda issue: issue.area, reverse=True)
+    issues.extend(found[:MAX_ISSUES_PER_KIND])
 
 
 def _holes_per_component(mask: np.ndarray, comp: np.ndarray, n: int, min_hole: int) -> np.ndarray:
@@ -262,24 +301,18 @@ def evaluate(svg_path: str, target_labels: np.ndarray, colors_lab: np.ndarray, *
             ious.append(np.count_nonzero(t & r) / union)
     metrics["mean_iou"] = float(np.mean(ious)) if ious else 1.0
 
-    tb, rb = _boundaries(target_labels), _boundaries(render)
-    if tb.any() and rb.any():
-        dist = cv2.distanceTransform((~rb).astype(np.uint8), cv2.DIST_L2, 3)
-        metrics["edge_error_px"] = float(np.clip(dist[tb], 0, 10).mean())
-    else:
-        metrics["edge_error_px"] = 0.0
-
+    _boundary_checks(target_labels, render, issues, metrics)
     _region_checks(target_labels, render, issues, metrics)
     if source_rgb is not None:
         _text_checks(text_boxes, source_rgb, rgba, issues, metrics)
     metrics.update(svg_complexity(svg_path))
-    for key in ("pixel_accuracy", "mean_iou", "edge_error_px"):
+    for key in ("pixel_accuracy", "mean_iou", "edge_error_px", "boundary_f1"):
         metrics[key] = round(metrics[key], 4)
 
     high = sum(1 for i in issues if i.severity == "high")
     medium = sum(1 for i in issues if i.severity == "medium")
     # Saturating penalties: every issue lowers the score, none can dominate it.
-    score = (100.0 * metrics["pixel_accuracy"]
+    score = (85.0 * metrics["pixel_accuracy"] + 15.0 * metrics["boundary_f1"]
              - 20.0 * (1.0 - np.exp(-high / 5.0))
              - 10.0 * (1.0 - np.exp(-medium / 30.0)))
     return QualityReport(max(0.0, score), metrics, issues)

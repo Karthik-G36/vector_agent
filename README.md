@@ -47,15 +47,22 @@ After tracing it renders the SVG and compares it with the analysed image:
 
 | Check | What it catches |
 |---|---|
-| pixel accuracy, edge error | shapes in the wrong place, wobbly outlines |
+| pixel accuracy, symmetric edge error, boundary F1 | shapes in the wrong place, wobbly outlines, extra contours |
 | every region present | missing letters, dots, small elements |
 | every hole preserved | filled-in counters (the inside of `e`, `a`, `o`) |
 | OCR of every detected word | broken or missing text (source vs. vector reading) |
 
-Each failure has a location. That area becomes a **detail region**: it is
+Each failure has a location. Boundary errors are clustered into local contour
+regions; text crops use tighter Potrace curve fitting to retain glyph terminals
+and counters. That area becomes a **detail region**: it is
 re-analysed at higher resolution with no speck filter and traced again, and
 only that area changes. The loop keeps the best-scoring result and stops when a
 repair round no longer helps (at most `REPAIR_ROUNDS`, default 2).
+
+OCR reports whether detection was unavailable, found qualifying text, or found
+no text passing its confidence filters in `text_analysis`. OCR is only a
+detection and verification aid: lettering remains outlined geometry, and an
+OCR miss does not mean the image contains no text.
 
 With `--vlm-review` (or `VLM_REVIEW=true`) a vision model additionally reviews
 the result. It receives the measured issues and must return **located**

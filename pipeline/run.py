@@ -165,11 +165,16 @@ def run_pipeline(img_path: Path, out_dir: Path, cfg: PipelineConfig) -> dict:
                   f"working image upscaled x{factor:.2f} -> {work_w}x{work_h}")
 
     text_boxes = []
+    text_analysis = {"status": "not_run", "reason": "text detection runs for flat artwork"}
     if palette.is_flat_art and (engine == "smart" or cfg.verify):
         from pipeline import textdetect
         if textdetect.available():
             with Image.open(source_png) as im:
                 text_boxes = textdetect.detect_text(np.asarray(im.convert("RGB")))
+            text_analysis = {"status": "detected" if text_boxes else "no_confident_text",
+                             "boxes_detected": len(text_boxes), "ocr": "Tesseract available"}
+            if not text_boxes:
+                text_analysis["reason"] = "No words passed the OCR confidence and length filters"
             if text_boxes:
                 from pipeline.palette import unify_text_colours
                 palette.labels = unify_text_colours(palette.labels, palette.colors_lab,
@@ -177,6 +182,8 @@ def run_pipeline(img_path: Path, out_dir: Path, cfg: PipelineConfig) -> dict:
                 words = " ".join(b.text for b in text_boxes[:12])
                 print(f"      Text: {len(text_boxes)} word(s) — {words}{' ...' if len(text_boxes) > 12 else ''}")
         else:
+            text_analysis = {"status": "unavailable", "boxes_detected": 0,
+                             "reason": textdetect.unavailable_reason}
             print(f"      Text: OCR not available — {textdetect.unavailable_reason}")
 
     # ── 4. Plan ───────────────────────────────────────────────────────────────
@@ -281,6 +288,7 @@ def run_pipeline(img_path: Path, out_dir: Path, cfg: PipelineConfig) -> dict:
         "palette": {"colors": ["#{:02x}{:02x}{:02x}".format(*c) for c in palette.colors_rgb],
                     "flat_art": palette.is_flat_art, "transparent": transparent},
         "text": [b.as_dict() for b in text_boxes],
+        "text_analysis": text_analysis,
         "detail_regions": details,
         "rounds": rounds,
         "quality": report.as_dict() if report else None,

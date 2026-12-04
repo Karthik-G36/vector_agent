@@ -35,7 +35,8 @@ from PIL import Image
 from pipeline.compose import compose_svg
 from pipeline.palette import Palette, assign_labels, edge_sigma, refine_labels, unify_text_colours
 from pipeline.shapes import extract_primitives
-from pipeline.vectorize import POTRACE_TURDSIZE, trace_mask_array
+from pipeline.vectorize import (POTRACE_ALPHAMAX, POTRACE_OPTTOLERANCE, POTRACE_TURDSIZE,
+                                trace_mask_array)
 
 TEXT_MIN_HEIGHT = 40        # detected words smaller than this (working px) get a hi-res crop
 MAX_DETAIL_FACTOR = 6.0
@@ -145,6 +146,10 @@ def worth_repairing(issue, upscale: float) -> bool:
     """Text and model-reported issues always; region issues only above a size floor."""
     if issue.kind in ("text_mismatch", "vlm"):
         return True
+    if issue.kind == "boundary_mismatch":
+        # Boundary error is a contour length, so it scales linearly with image
+        # resolution rather than with the area of a filled region.
+        return issue.area >= max(12, int(4 * upscale))
     return issue.area >= MIN_REPAIR_SOURCE_PX * upscale * upscale
 
 
@@ -215,7 +220,9 @@ def _paths_xml(groups, prefix: str | None) -> list[str]:
     return out
 
 
-def _trace_mask(mask: np.ndarray, turdsize: int, corner_tol: float, prefix: str | None) -> tuple[list[str], dict]:
+def _trace_mask(mask: np.ndarray, turdsize: int, corner_tol: float, prefix: str | None, *,
+                alphamax: float = POTRACE_ALPHAMAX,
+                opttolerance: float = POTRACE_OPTTOLERANCE) -> tuple[list[str], dict]:
     stats = {"primitives": 0, "kinds": {}}
     parts: list[str] = []
     rest = mask
@@ -225,7 +232,8 @@ def _trace_mask(mask: np.ndarray, turdsize: int, corner_tol: float, prefix: str 
             parts += _paths_xml([(None, [p.d])], prefix)
             stats["kinds"][p.kind] = stats["kinds"].get(p.kind, 0) + 1
         stats["primitives"] = len(prims)
-    parts += _paths_xml(trace_mask_array(rest, turdsize), prefix)
+    parts += _paths_xml(trace_mask_array(rest, turdsize, alphamax=alphamax,
+                                         opttolerance=opttolerance), prefix)
     return parts, stats
 
 
@@ -281,7 +289,12 @@ def trace(inp: SmartInput, svg_path: str, details: list[DetailRegion]) -> dict:
             if not cmask.any():
                 continue
             prefix = f"translate({c.x0},{c.y0}) scale({c.sx:.6g},{c.sy:.6g})"
-            p, s = _trace_mask(cmask, c.region.turdsize, corner_tol, prefix)
+            # Text crops get tighter curve fitting to keep terminals and counters
+            # crisp; the regular global trace retains the default smoother profile.
+            is_text = "text" in c.region.reason.split("+")
+            p, s = _trace_mask(cmask, c.region.turdsize, corner_tol, prefix,
+                               alphamax=0.75 if is_text else POTRACE_ALPHAMAX,
+                               opttolerance=0.10 if is_text else POTRACE_OPTTOLERANCE)
             parts += p
             stats["primitives"] += s["primitives"]
         if not parts:
