@@ -38,6 +38,10 @@ SNAP_DEGREES = 3.0        # lines this close to horizontal / vertical are snappe
                           # (in lettering a 1-3 degree tilt is noise; the caller's raster
                           # check rejects a snap that moves an edge too far)
 MERGE_TOL = 1.5           # nearly collinear neighbouring lines merge within this x tol
+BOW_SOURCE_PX = 0.25      # source px: a bend this visible makes a run a curve, however long
+BOW_NOISE = 1.0           # ...unless the measurement noise is larger: on a straight but pixel-
+                          # stepped edge the fitted bow scatters by ~BOW_NOISE / sqrt(L) source px
+                          # (L in source px), so short runs need a bigger bend to count
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -299,7 +303,7 @@ def _turn_corners(q: np.ndarray, s: int, min_angle: float) -> list[int]:
 
 # ── line runs and junctions ───────────────────────────────────────────────────
 
-def _straight_runs(p: np.ndarray, tol: float, min_line: float) -> list[list]:
+def _straight_runs(p: np.ndarray, tol: float, min_line: float, px: float = 1.0) -> list[list]:
     """Maximal straight runs [start, length, centre, direction] of a closed contour."""
     n = len(p)
     idx = _dp_indices(p, tol)
@@ -307,11 +311,12 @@ def _straight_runs(p: np.ndarray, tol: float, min_line: float) -> list[list]:
     chords = [float(np.linalg.norm(p[idx[(e + 1) % m]] - p[idx[e]])) for e in range(m)]
     claimed = np.zeros(m, bool)
     runs = []
-
     def bow_ok(q, c, d):
-        # A chord of length L on a curve of radius R bows by L^2 / 8R: allow a
-        # bow that grows with length, so only near-infinite radii count as lines.
-        return _bow(q, c, d) <= max(0.4, 0.3 * tol, float(np.linalg.norm(q[-1] - q[0])) / 60.0)
+        # The bow is fitted over the whole run, so pixel noise averages out as
+        # the run grows: a run is a curve when its bend is both visible and
+        # above the noise for its length — in source px, so the same at any size.
+        length = max(float(np.linalg.norm(q[-1] - q[0])) / px, 1.0)
+        return _bow(q, c, d) <= px * max(BOW_SOURCE_PX, BOW_NOISE / np.sqrt(length))
 
     def span(lo, hi):
         start = idx[lo]
@@ -476,13 +481,13 @@ def _fit_closed_curve(p, tol, w, sup, sigma_pts) -> list:
     return pieces
 
 
-def fit_contour(p: np.ndarray, tol: float, min_line: float) -> tuple[list, dict]:
+def fit_contour(p: np.ndarray, tol: float, min_line: float, px: float = 1.0) -> tuple[list, dict]:
     """
     Fit one closed contour. Returns (pieces, stats): pieces are ("L", p0, p1)
     and ("C", bezier(4, 2)) forming a closed outline; stats count lines,
     corners and curves and give the straight share of the outline length.
     tol: max deviation in px (about one source pixel); min_line: shortest
-    straight run kept as a line.
+    straight run kept as a line; px: contour units per source pixel.
     """
     n = len(p)
     step = float(np.mean(np.linalg.norm(np.diff(np.vstack([p, p[:1]]), axis=0), axis=1)))
@@ -492,7 +497,7 @@ def fit_contour(p: np.ndarray, tol: float, min_line: float) -> tuple[list, dict]
     sigma_pts = tol / step                                   # curve smoothing: one tolerance of arc
     stats = {"lines": 0, "corners": 0, "curves": 0, "line_len": 0.0, "total_len": step * n}
 
-    runs = _straight_runs(p, tol, min_line) if n >= 8 else []
+    runs = _straight_runs(p, tol, min_line, px) if n >= 8 else []
     if runs:
         runs.sort(key=lambda r: r[0])
         shift = runs[0][0]                                   # start at the first run: no run wraps

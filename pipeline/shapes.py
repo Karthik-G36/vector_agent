@@ -322,7 +322,7 @@ def _fit_outline(comp_mask: np.ndarray, px_scale: float) -> tuple[str, list] | N
             # A small contour (a letter counter, a dot) must not be fitted with a
             # tolerance comparable to its own size: it would collapse.
             side = float(min(np.ptp(pts[:, 0]), np.ptp(pts[:, 1])))
-            pieces, st = outline.fit_contour(pts, min(tol, max(0.5, side / 6.0)), min_line)
+            pieces, st = outline.fit_contour(pts, min(tol, max(0.5, side / 6.0)), min_line, px_scale)
             if not pieces:
                 return None
             fits.append(("outline", pieces, is_hole))

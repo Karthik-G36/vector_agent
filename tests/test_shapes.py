@@ -9,6 +9,7 @@ import unittest
 import numpy as np
 
 from helpers import binary_shape
+from pipeline.geometry_metrics import flatten_path
 from pipeline.shapes import extract_primitives
 
 E_POLY = [(30, 20), (120, 20), (120, 40), (55, 40), (55, 70), (105, 70), (105, 90), (55, 90),
@@ -114,6 +115,31 @@ class ShapeTests(unittest.TestCase):
         pts = np.array(_numbers(prims[0].d)).reshape(-1, 2)
         for v in corners:
             self.assertLess(np.min(np.linalg.norm(pts - np.array(v), axis=1)), 2.0, f"corner {v} missing")
+
+    @unittest.expectedFailure
+    def test_gently_bowed_stroke_keeps_its_curve(self):
+        """
+        A long stem with one edge bowed by 0.8 source px (Comic Sans-like) is
+        a curve on that side, however long: a straight line there would sit
+        ~0.5 source px off the true edge along its middle.
+
+        KNOWN DEFECT: the edge is split into two halves that each pass the bow
+        test, both snapped vertical, with a 0.3 source px jog between them
+        (touching runs are never merged or demoted: the gap between runs that
+        share a vertex is computed as n - 1 in outline._straight_runs).
+        """
+        def draw(d, s):
+            right = [(180 + 1.6 * (1 - ((y - 160) / 120) ** 2), y) for y in np.linspace(40, 280, 61)]
+            d.polygon([(x * s, y * s) for x, y in [(80, 280), (80, 40)] + right], fill=255)
+        mask = binary_shape(draw, size=(240, 320))                  # drawn at 2 px per source px
+        prims, rest = extract_primitives(mask, px_scale=2.0)
+        self.assertEqual(len(prims), 1)
+        self.assertEqual(prims[0].kind, "outline")
+        self.assertGreaterEqual(prims[0].d.count("C"), 1)
+        poly = np.vstack(flatten_path(prims[0].d))
+        right = poly[(poly[:, 0] > 130) & (np.abs(poly[:, 1] - 160) < 40)]
+        true_x = 180 + 1.6 * (1 - ((right[:, 1] - 160) / 120) ** 2)
+        self.assertLess(float(np.abs(right[:, 0] - true_x).max()), 0.6)
 
     def test_small_serrated_shape_is_left_to_potrace(self):
         """Below the size gate (small text) noise and shape cannot be separated: Potrace traces it."""
