@@ -38,6 +38,9 @@ SNAP_DEGREES = 3.0        # lines this close to horizontal / vertical are snappe
                           # (in lettering a 1-3 degree tilt is noise; the caller's raster
                           # check rejects a snap that moves an edge too far)
 MERGE_TOL = 1.5           # nearly collinear neighbouring lines merge within this x tol
+CURVE_TOL = 0.5           # x tol for Bézier fitting: curves are fitted to the SMOOTHED outline
+                          # (noise already removed), so they can follow it closely; only line
+                          # detection needs the full noise tolerance
 BOW_SOURCE_PX = 0.25      # source px: a bend this visible makes a run a curve, however long
 BOW_NOISE = 1.0           # ...unless the measurement noise is larger: on a straight but pixel-
                           # stepped edge the fitted bow scatters by ~BOW_NOISE / sqrt(L) source px
@@ -375,8 +378,7 @@ def _straight_runs(p: np.ndarray, tol: float, min_line: float, px: float = 1.0) 
         merged = False
         for j in range(len(runs)):
             a, b = runs[j], runs[(j + 1) % len(runs)]   # includes the pair across the list start
-            gap = (b[0] - (a[0] + a[1])) % n
-            if gap > max(3, n // 50) or _angle(a[3], b[3]) >= MIN_CORNER_TURN:
+            if not _soft_neighbours(a, b, n):
                 continue
             ln = (b[0] + b[1] - a[0]) % n or n
             q = _ring(p, a[0], ln)
@@ -386,7 +388,26 @@ def _straight_runs(p: np.ndarray, tol: float, min_line: float, px: float = 1.0) 
                 runs.pop((j + 1) % len(runs))
                 merged = True
                 break
+
+    # Neighbours that meet almost straight but are not one line together are
+    # chords of a gentle curve (each half passed the bow test on its own): a
+    # designer would draw one curve there, not two lines with a kink or jog.
+    if len(runs) > 1:
+        soft = set()
+        for j in range(len(runs)):
+            a, b = runs[j], runs[(j + 1) % len(runs)]
+            if a is not b and _soft_neighbours(a, b, n):
+                soft |= {j, (j + 1) % len(runs)}
+        runs = [r for k, r in enumerate(runs) if k not in soft]
     return runs
+
+
+def _soft_neighbours(a, b, n: int) -> bool:
+    """Run b follows run a (sharing an end vertex or after a short gap) at a turn below MIN_CORNER_TURN."""
+    gap = (b[0] - (a[0] + a[1])) % n
+    if gap > n // 2:
+        gap -= n                     # runs that share their end vertex overlap by one point: -1
+    return -2 <= gap <= max(3, n // 50) and _angle(a[3], b[3]) < MIN_CORNER_TURN
 
 
 def _trim_end(p, run, idx, direction, tol, w):
@@ -455,7 +476,7 @@ def _fit_curve_zone(zone, t1, t2, tol, w, sup, sigma_pts) -> tuple[list, int]:
         q = _smooth_open(zone[bounds[k]:bounds[k + 1] + 1], sigma_pts)
         ta = t1 if k == 0 else None
         tb = t2 if k == len(bounds) - 2 else None
-        out += [("C", bz) for bz in fit_cubics(q, ta, tb, tol, w)]
+        out += [("C", bz) for bz in fit_cubics(q, ta, tb, CURVE_TOL * tol, w)]
     return out, len(cuts)
 
 
@@ -470,14 +491,14 @@ def _fit_closed_curve(p, tol, w, sup, sigma_pts) -> list:
             q = p[np.arange(a, b + 1) % n]
             ta = _unit(p[(a + w // 2) % n] - p[(a - w // 2) % n])
             tb = -_unit(p[(b + w // 2) % n] - p[(b - w // 2) % n])
-            pieces += [("C", bz) for bz in fit_cubics(q, ta, tb, tol, w)]
+            pieces += [("C", bz) for bz in fit_cubics(q, ta, tb, CURVE_TOL * tol, w)]
         return pieces
     pieces = []
     for k in range(len(cuts)):
         a, b = cuts[k], cuts[(k + 1) % len(cuts)]
         length = ((b - a) % n) + 1 if len(cuts) > 1 else n + 1
         q = _smooth_open(_ring(p, a, length), sigma_pts)
-        pieces += [("C", bz) for bz in fit_cubics(q, None, None, tol, w)]
+        pieces += [("C", bz) for bz in fit_cubics(q, None, None, CURVE_TOL * tol, w)]
     return pieces
 
 

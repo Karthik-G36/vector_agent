@@ -171,6 +171,25 @@ class PaletteTests(unittest.TestCase):
         out = unify_text_colours(bg, colors_lab, [(5, 5, 70, 30)])
         self.assertTrue((out[10:30, 10:40] == 1).all())
 
+    def test_unify_text_colours_leaves_overlapping_graphic_alone(self):
+        """
+        A light-green figure behind dark-green lettering (one similarity group)
+        crosses the word box: it continues outside the box, so it is not part
+        of the word and keeps its colour. A light letter inside the box is still
+        unified.
+        """
+        colors_lab = rgb_to_lab(np.array([[[255, 255, 255]], [[0, 147, 84]], [[144, 200, 167]]],
+                                         np.uint8)).reshape(-1, 3)
+        labels = np.zeros((120, 200), np.int16)
+        labels[40:80, 10:120] = 1                      # the word, dark green
+        labels[0:120, 130:160] = 2                     # a figure crossing the box, light green
+        labels[40:80, 170:185] = 2                     # one light letter inside the box
+        labels[50:70, 30:50] = 2                       # a counter in the word showing the figure
+        out = unify_text_colours(labels, colors_lab, [(5, 38, 190, 44)])
+        self.assertTrue((out[0:120, 130:160] == 2).all())
+        self.assertTrue((out[40:80, 170:185] == 1).all())
+        self.assertTrue((out[50:70, 30:50] == 2).all())
+
     def test_assign_labels_with_fixed_palette(self):
         def draw(d, s):
             d.ellipse([10 * s, 10 * s, 90 * s, 90 * s], fill=NAVY)

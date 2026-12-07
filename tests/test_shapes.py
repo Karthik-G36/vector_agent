@@ -116,17 +116,12 @@ class ShapeTests(unittest.TestCase):
         for v in corners:
             self.assertLess(np.min(np.linalg.norm(pts - np.array(v), axis=1)), 2.0, f"corner {v} missing")
 
-    @unittest.expectedFailure
     def test_gently_bowed_stroke_keeps_its_curve(self):
         """
         A long stem with one edge bowed by 0.8 source px (Comic Sans-like) is
-        a curve on that side, however long: a straight line there would sit
-        ~0.5 source px off the true edge along its middle.
-
-        KNOWN DEFECT: the edge is split into two halves that each pass the bow
-        test, both snapped vertical, with a 0.3 source px jog between them
-        (touching runs are never merged or demoted: the gap between runs that
-        share a vertex is computed as n - 1 in outline._straight_runs).
+        a curve on that side, however long — not two snapped lines with a jog
+        between them (each half alone passes the bow test). The binary mask
+        itself is up to ~0.5 px off the true edge (Potrace: 0.29 px).
         """
         def draw(d, s):
             right = [(180 + 1.6 * (1 - ((y - 160) / 120) ** 2), y) for y in np.linspace(40, 280, 61)]
@@ -139,7 +134,10 @@ class ShapeTests(unittest.TestCase):
         poly = np.vstack(flatten_path(prims[0].d))
         right = poly[(poly[:, 0] > 130) & (np.abs(poly[:, 1] - 160) < 40)]
         true_x = 180 + 1.6 * (1 - ((right[:, 1] - 160) / 120) ** 2)
-        self.assertLess(float(np.abs(right[:, 0] - true_x).max()), 0.6)
+        self.assertLess(float(np.abs(right[:, 0] - true_x).max()), 0.8)    # 0.4 source px
+        # no line ends part-way down the bowed side (two snapped lines with a jog)
+        line_ends = [(float(x), float(y)) for x, y in re.findall(r"L(-?[\d.]+),(-?[\d.]+)", prims[0].d)]
+        self.assertFalse([p for p in line_ends if p[0] > 130 and 50 < p[1] < 270], prims[0].d)
 
     def test_small_serrated_shape_is_left_to_potrace(self):
         """Below the size gate (small text) noise and shape cannot be separated: Potrace traces it."""

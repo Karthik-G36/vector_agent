@@ -94,6 +94,8 @@ _EARN_MIN_BORDER_SHARE = 0.2 # a colour must make up this share of the border to
 _UNIFY_DELTA_E = 45.0      # colours closer than this may be one ink split in two
 _UNIFY_MAX_SHARE = 0.003   # only regions up to this share of the image (letters, icons)
 _UNIFY_MIN_PX = 2000
+_UNIFY_MIN_BG_TOUCH = 0.1  # a letter in the other shade touches the word's background along at
+                           # least this share of its edge; a counter (enclosed by ink) does not
 
 # Sub-pixel feature recovery (see _recover_thin_features): a thin streak that is
 # clearly lighter than the shape around it (the counter of a small 'e') or
@@ -874,6 +876,13 @@ def unify_text_colours(labels: np.ndarray, colors_lab: np.ndarray, boxes,
     border) is excluded, so dark text on an olive background never merges into
     it. Boxes are (x, y, w, h); `offset`/`scale` map them into this label map
     (label px = (box px - offset) / scale) for high-resolution crops.
+
+    Only the word's own pixels are recoloured. A patch of another colour is
+    part of the word when it lies inside the box AND touches the background
+    (a letter, or part of one, printed in the other shade). It is not when it
+    continues outside the box (a graphic the word overlaps, e.g. a figure
+    behind the lettering) or is enclosed by the ink (a letter's counter that
+    shows that graphic through it): those keep their colour.
     """
     groups = _similar_groups(np.asarray(colors_lab, np.float32), _UNIFY_DELTA_E)
     if not groups or not boxes:
@@ -892,15 +901,32 @@ def unify_text_colours(labels: np.ndarray, colors_lab: np.ndarray, boxes,
         border = np.concatenate([sub[0], sub[-1], sub[:, 0], sub[:, -1]])
         border = border[border >= 0]
         bg = int(np.bincount(border).argmax()) if len(border) else -1
+        # OCR boxes may clip glyph edges by a few pixels.
+        m = max(3, (y1 - y0) // 10)
         for group in groups:
             cand = [k for k in group if k != bg]
             if len(cand) < 2:
                 continue
-            member = np.isin(sub, cand)
-            if not member.any():
-                continue
             counts = [int(np.count_nonzero(sub == k)) for k in cand]
-            sub[member] = cand[int(np.argmax(counts))]
+            if not any(counts):
+                continue
+            ink = cand[int(np.argmax(counts))]
+            for k, cnt in zip(cand, counts):
+                if k == ink or cnt == 0:
+                    continue
+                _, comp, stats, _ = cv2.connectedComponentsWithStats((out == k).astype(np.uint8), connectivity=8)
+                comp_sub = comp[y0:y1, x0:x1]
+                for c in np.unique(comp_sub[sub == k]):
+                    cx, cy, cw, ch = (int(v) for v in stats[c, :4])
+                    if not (cx >= x0 - m and cy >= y0 - m and cx + cw <= x1 + m and cy + ch <= y1 + m):
+                        continue                       # continues outside the word: a graphic
+                    wx0, wy0 = max(0, cx - 1), max(0, cy - 1)
+                    win = comp[wy0:cy + ch + 1, wx0:cx + cw + 1] == c
+                    ring = cv2.dilate(win.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & ~win
+                    around = out[wy0:cy + ch + 1, wx0:cx + cw + 1][ring]
+                    if len(around) and np.count_nonzero(around == bg) >= _UNIFY_MIN_BG_TOUCH * len(around):
+                        sub[comp_sub == c] = ink
+                    # else: enclosed by the ink — a counter showing what is behind the word
     return out
 
 
