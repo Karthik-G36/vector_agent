@@ -89,7 +89,7 @@ def _color_distance(c1: tuple, c2: tuple) -> int:
     return max(abs(a - b) for a, b in zip(c1, c2))
 
 
-def _group_by_color(segments: list[dict]) -> list[dict]:
+def _group_by_color(segments: list[dict], tolerance: int = _COLOR_MERGE_TOLERANCE) -> list[dict]:
     """
     Merge segments with similar dominant colours into one layer.
     Each layer holds a list of regions; each region is a list of
@@ -101,12 +101,15 @@ def _group_by_color(segments: list[dict]) -> list[dict]:
         if not region:
             continue
         color = seg["color"]
+        gradient = seg.get("gradient")
         # Only merge into the layer directly below: merging into an earlier
         # layer would move this region under the layers painted in between.
-        if groups and _color_distance(color, groups[-1]["color"]) <= _COLOR_MERGE_TOLERANCE:
+        # Gradient-filled layers never merge (they would share one fill).
+        if (groups and gradient is None and groups[-1]["gradient"] is None
+                and _color_distance(color, groups[-1]["color"]) <= tolerance):
             groups[-1]["regions"].append(region)
         else:
-            groups.append({"color": color, "regions": [region]})
+            groups.append({"color": color, "regions": [region], "gradient": gradient})
     return groups
 
 
@@ -120,6 +123,7 @@ def compose_svg(
     height: int | None = None,
     background_rect: bool = True,
     quiet: bool = False,
+    merge_tolerance: int = _COLOR_MERGE_TOLERANCE,
 ) -> None:
     """
     Build a single layered SVG from per-region traces.
@@ -129,6 +133,10 @@ def compose_svg(
     width/height: output size in px (defaults to the traced viewBox size).
     background_rect: paint the largest layer as a full-canvas rect. Pass False
               for transparent sources.
+    merge_tolerance: consecutive layers within this L-inf colour distance share
+              one <g> and ITS colour. Pass 0 when every colour is a deliberate
+              ink (the smart engine's palette: two bands of a shading 15 apart
+              must not be painted the same).
     """
     if not segments:
         raise ValueError("compose_svg: no segments provided")
@@ -140,7 +148,7 @@ def compose_svg(
     out_w = width if width is not None else round(vb_w)
     out_h = height if height is not None else round(vb_h)
 
-    groups = _group_by_color(segments)
+    groups = _group_by_color(segments, merge_tolerance)
     if not groups:
         raise ValueError("compose_svg: traced segments contain no paths")
 
@@ -151,22 +159,39 @@ def compose_svg(
     ]
 
     total_paths = 0
+    defs: list[str] = []
     for i, g in enumerate(groups):
         r, g_val, b = g["color"]
         fill = f"#{r:02x}{g_val:02x}{b:02x}"
+        grad = g.get("gradient")
+        grad_ids: dict[str | None, str] = {}
+
+        def grad_fill(transform: str | None) -> str:
+            # A gradient in userSpaceOnUse is read in the painted element's own
+            # user space (its transform included): one variant per transform.
+            if transform not in grad_ids:
+                gid = f"grad_{i}" + (f"_{len(grad_ids)}" if grad_ids else "")
+                defs.append("    " + grad.svg_def(gid, transform))
+                grad_ids[transform] = gid
+            return f' fill="url(#{grad_ids[transform]})"'
+
         lines.append(f'  <g id="layer_{i}" fill="{fill}" fill-rule="evenodd" stroke="none">')
         if i == 0 and background_rect:
-            lines.append(f'    <rect x="{vb_x:g}" y="{vb_y:g}" width="{vb_w:g}" height="{vb_h:g}"/>')
+            f_attr = grad_fill(None) if grad else ""
+            lines.append(f'    <rect x="{vb_x:g}" y="{vb_y:g}" width="{vb_w:g}" height="{vb_h:g}"{f_attr}/>')
             total_paths += 1
         else:
             for region in g["regions"]:
                 for transform, ds in region:
                     compound = " ".join(_simplify_d(d, _RDP_EPSILON) for d in ds)
                     t_attr = f' transform="{transform}"' if transform else ""
-                    lines.append(f'    <path{t_attr} d="{compound}"/>')
+                    f_attr = grad_fill(transform) if grad else ""
+                    lines.append(f'    <path{t_attr}{f_attr} d="{compound}"/>')
                     total_paths += 1
         lines.append("  </g>")
 
+    if defs:
+        lines[2:2] = ["  <defs>", *defs, "  </defs>"]
     lines.append("</svg>")
     Path(output_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 

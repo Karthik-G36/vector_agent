@@ -87,6 +87,7 @@ _SANDWICH_SHARE = 0.25     # each neighbour must touch this share of the band's 
 _EARN_BETA = 10.0            # dE per boundary edge, per SOURCE pixel of edge length
 _EARN_MAX_SOURCE_PX = 100    # only components up to this many source pixels are tested
 _EARN_MIN_BORDER_SHARE = 0.2 # a colour must make up this share of the border to absorb it
+_SOLID_CORE_SOURCE_PX = 1.0  # a component with a uniform core this far (source px) inside its edge is solid
 
 # Region colour consistency (see _unify_small_regions): a small connected
 # shape — a letter, an icon — made of two SIMILAR palette colours is one ink
@@ -96,6 +97,11 @@ _UNIFY_MAX_SHARE = 0.003   # only regions up to this share of the image (letters
 _UNIFY_MIN_PX = 2000
 _UNIFY_MIN_BG_TOUCH = 0.1  # a letter in the other shade touches the word's background along at
                            # least this share of its edge; a counter (enclosed by ink) does not
+_UNIFY_GRAPHIC_SHARE = 0.005   # a colour with this share of the image outside all word boxes is a
+                                # graphic's colour: its patches in a word are never repainted
+_UNIFY_MIN_LETTER_BORDER = 0.9  # ...and at least this share of its edge is background or ink: a
+                                # letter sits on the background, a highlight band borders other
+                                # highlight colours
 
 # Sub-pixel feature recovery (see _recover_thin_features): a thin streak that is
 # clearly lighter than the shape around it (the counter of a small 'e') or
@@ -103,6 +109,10 @@ _UNIFY_MIN_BG_TOUCH = 0.1  # a letter in the other shade touches the word's back
 # never crosses the 50 % point of its anti-alias ramp.
 _THIN_CONTRAST = 0.35      # share of the lightness gap the streak must reach
 _THIN_MIN_DL = 20.0        # colours must differ this much in lightness
+_THIN_FAINT_CONTRAST = 0.5 # ... for a hairline with no ink pixel nearby (it takes the darkest ink)
+_THIN_HYSTERESIS = 0.6    # a dark hairline continues through pixels down to this share of the threshold
+_THIN_LINE_MIN_DL = 40.0  # hysteresis / faint-line recovery only for a line this much darker than its area
+_THIN_MIN_RESPONSE = 12.0 # ... and never through pixels less than this much darker (JPEG noise)
 
 # Missing-colour recovery: thin strokes (hairlines, line art, small text) have
 # no flat pixels, so step 1 never samples their colour. Non-flat pixels that no
@@ -111,6 +121,14 @@ _MISSING_DELTA_E = 15.0    # residual above which a pixel is "unexplained"
 _MISSING_MIN_SHARE = 0.001 # unexplained cluster must cover this share of the image
 _MISSING_CORE_DELTA_E = 8.0  # ...with that many pixels this close to its colour: a real
                              # stroke has a solid core, JPEG chroma noise is diffuse
+
+# Small solid patches (see _recover_patches): a cartoon's eye whites and irises.
+_PATCH_DELTA_E = 10.0      # flat pixels this far from every colour and blend are unexplained
+_PATCH_MIN_SOURCE_PX = 5   # a compact uniform blob of at least this many SOURCE pixels is a real colour
+_PATCH_BLEND_DIST = 12.0   # ...unless it lies within this of the line between two colours (a blend):
+                           # measured: red fading into black 10.3, real irises / a 2nd yellow 15-18
+_TRANSITION_MAX_FLAT = 0.05  # a colour with this share of flat pixels has a solid body: never a band
+                             # (measured: blend colours 0.000, a 1-px outline 0.002, eye whites 0.20, irises 0.10)
 
 # Off-white / off-black inks (JPEG paper tone, #f9f9f8) snap to pure white / black.
 _PURE_SNAP_DELTA_E = 4.0
@@ -130,6 +148,7 @@ class Palette:
     areas: np.ndarray               # (K,) pixel count per colour
     is_flat_art: bool
     stats: dict = field(default_factory=dict)
+    gradients: dict = field(default_factory=dict)   # colour index -> gradients.Gradient (shaded region)
 
     def snapped_rgb(self, fill=(255, 255, 255)) -> np.ndarray:
         """Image with every opaque pixel replaced by its palette colour."""
@@ -142,8 +161,12 @@ class Palette:
     def describe(self) -> str:
         cols = ", ".join("#{:02x}{:02x}{:02x}".format(*c) for c in self.colors_rgb)
         kind = "flat-colour art" if self.is_flat_art else "continuous-tone (not snapped)"
-        return (f"{len(self.colors_rgb)} colours [{cols}] — {kind}; "
-                f"fit={self.stats.get('fit', 0):.3f} flat={self.stats.get('flat_share', 0):.2f}")
+        if self.gradients:
+            kind += f" with {len(self.gradients)} gradient fill(s)"
+        fit = f"fit={self.stats.get('fit', 0):.3f}"
+        if "gradient_fit" in self.stats:
+            fit += f" (with gradients {self.stats['gradient_fit']:.3f})"
+        return f"{len(self.colors_rgb)} colours [{cols}] — {kind}; {fit} flat={self.stats.get('flat_share', 0):.2f}"
 
 
 # ── colour conversions ────────────────────────────────────────────────────────
@@ -477,6 +500,12 @@ def _dissolve_unearned(labels: np.ndarray, lab: np.ndarray, rgb: np.ndarray,
     h, w = labels.shape
     out = labels.copy()
     areas = np.bincount(labels[labels >= 0].astype(np.int64), minlength=k_count)
+    # A solid patch (eye white, iris) has a uniform core away from its edge;
+    # JPEG ringing / a droplet is a thin band along an edge.
+    flat = _flat_mask(lab, labels >= 0)
+    core_r = max(1, int(round(_SOLID_CORE_SOURCE_PX * upscale)))
+    core_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * core_r + 1, 2 * core_r + 1))
+    min_core = max(4, int(round((_SOLID_CORE_SOURCE_PX * upscale) ** 2)))
     # Smallest first, across all colours: a one-pixel speck of a stray colour
     # must dissolve before a droplet next to it can merge INTO it.
     small = []
@@ -508,6 +537,10 @@ def _dissolve_unearned(labels: np.ndarray, lab: np.ndarray, rgb: np.ndarray,
                 if c >= _EARN_MIN_BORDER_SHARE * len(nb) and areas[v] >= max_area]
         if not cand:
             continue
+        core = cv2.erode(np.pad(m, 1).astype(np.uint8), core_k)[1:-1, 1:-1].astype(bool) & flat[y0:y1, x0:x1]
+        if (core.sum() >= min_core
+                and min(np.linalg.norm(centers[k] - centers[c]) for c in cand) >= _PATCH_DELTA_E):
+            continue                       # a solid patch of a distinct colour, not ringing
         p_lab = lab[y0:y1, x0:x1][m].astype(np.float32)
         p_rgb = rgb[y0:y1, x0:x1][m].astype(np.float32)
         keep = _label_costs(p_lab, p_rgb, [k] + cand, centers, centers_rgb)[:, 0]
@@ -600,12 +633,27 @@ def _recover_thin_features(labels: np.ndarray, lab: np.ndarray, centers: np.ndar
     size = max(3, 2 * int(round(upscale)) + 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
     light = np.ascontiguousarray(lab[:, :, 0], dtype=np.float32)
+    raw_light = light
+    transparent = labels < 0
+    if transparent.any() and not transparent.all():
+        # Transparent pixels store arbitrary RGB (black): a dark outline along
+        # the edge of a transparent image would have no lighter side and never
+        # be found. Give them the lightness of the nearest opaque pixel — the
+        # outline still has the body on its inner side; a light shape's own
+        # edge sees only itself.
+        from scipy.ndimage import distance_transform_edt
+        _, (iy, ix) = distance_transform_edt(transparent, return_indices=True)
+        light = np.ascontiguousarray(light[iy, ix])
     tophat = light - cv2.morphologyEx(light, cv2.MORPH_OPEN, kernel)
     blackhat = cv2.morphologyEx(light, cv2.MORPH_CLOSE, kernel) - light
     lum = centers[:, 0]
     window = np.ones((size + 2, size + 2), np.uint8)
     out = labels.copy()
     best_gap = np.full(labels.shape, np.inf, np.float32)
+    darkest = int(np.argmin(lum))
+    body_iter = max(1, int(round(upscale / 2)))
+    near_body = {j: cv2.dilate((labels == j).astype(np.uint8), np.ones((3, 3), np.uint8),
+                               iterations=body_iter).astype(bool) for j in range(k_count)}
     for j in range(k_count):
         near_j = cv2.dilate((labels == j).astype(np.uint8), window).astype(bool)
         for k in range(k_count):
@@ -614,27 +662,76 @@ def _recover_thin_features(labels: np.ndarray, lab: np.ndarray, centers: np.ndar
                 continue
             response = tophat if gap > 0 else blackhat
             cand = (labels == k) & near_j & (response >= _THIN_CONTRAST * abs(gap)) & (abs(gap) < best_gap)
+            strong_line = gap < 0 and abs(gap) >= _THIN_LINE_MIN_DL
+            if strong_line and cand.any():
+                # Hysteresis: a hairline's darkness varies along it, so a single
+                # threshold leaves a dashed line. Grow the strong pixels along
+                # connected weaker ones (down to _THIN_HYSTERESIS of the threshold).
+                # Only for a clearly dark line (gap >= _THIN_LINE_MIN_DL): on red
+                # JPEG text the gap to a navy ink is ~20 and JPEG dips of ~10 inside
+                # the letters would grow into navy specks.
+                weak_t = max(_THIN_HYSTERESIS * _THIN_CONTRAST * abs(gap), _THIN_MIN_RESPONSE)
+                # Grow only AWAY from the ink's existing shapes: bridging the gaps
+                # of a dashed hairline is the point; spreading into the soft rim
+                # of a letter that is already that ink would thicken it.
+                weak = ((labels == k) & near_j & ~near_body[j] & (response >= weak_t)
+                        & (lum[k] - raw_light >= weak_t) & (abs(gap) < best_gap))
+                cand = _seeded(weak, cand)
+            if j == darkest and strong_line:
+                # A faint hairline (1 source px, never reaching its ink anywhere
+                # along it: the face lines of a small cartoon) has no ink pixel
+                # nearby to copy; it takes the darkest ink — the line colour —
+                # when it is clearly dark (stricter contrast).
+                strong_t = max(_THIN_FAINT_CONTRAST * abs(gap), 2 * _THIN_MIN_RESPONSE)
+                # The line must be darker than ITS OWN colour, not only than the
+                # brightest pixel nearby: a thin orange stroke next to white is
+                # "dark" against the white but is simply orange.
+                strong = ((labels == k) & ~near_j & (blackhat >= strong_t)
+                          & (lum[k] - raw_light >= strong_t) & (abs(gap) < best_gap))
+                if strong.any():
+                    weak_t = max(_THIN_HYSTERESIS * strong_t, _THIN_MIN_RESPONSE)
+                    weak = ((labels == k) & (blackhat >= weak_t) & (lum[k] - raw_light >= weak_t)
+                            & (abs(gap) < best_gap))
+                    cand |= _seeded(weak, strong)
             out[cand] = j
             best_gap[cand] = abs(gap)
     return out
 
 
+def _seeded(weak: np.ndarray, strong: np.ndarray) -> np.ndarray:
+    """Connected parts of `weak` that contain a `strong` pixel (hysteresis)."""
+    n, comp = cv2.connectedComponents((weak | strong).astype(np.uint8), connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[np.unique(comp[strong])] = True
+    keep[0] = False
+    return keep[comp]
+
+
 def _label(lab: np.ndarray, rgb: np.ndarray, opaque: np.ndarray, centers: np.ndarray,
-           upscale: float, dissolve: bool = True) -> np.ndarray:
+           upscale: float, dissolve: bool = True, protected=()) -> np.ndarray:
     """
     dissolve: run _dissolve_unearned. Off while the palette itself is being
     decided — the transition-band test (_find_transitions) must see the raw
     halo pixels, otherwise a halo colour no longer looks like a thin band and
     survives as a duplicate ink.
+    protected: colours of verified solid patches (_recover_patches). The
+    clean-up steps below are built for halos and droplets; a 2-source-px blue
+    iris between a white eye and a black pupil looks like a white/black halo
+    to them. Pixels first assigned a protected colour keep it.
     """
     radius = int(np.clip(round(2 * upscale + 1), 3, 9))
     labels = _assign_local(lab, rgb, opaque, centers, radius)
+    keep = np.isin(labels, list(protected)) if protected else None
+    first = labels.copy() if keep is not None else None
     labels = _clean_fringe(labels, lab, rgb, centers, upscale)
     if dissolve:
         labels = _dissolve_unearned(labels, lab, rgb, centers, upscale)
     labels = _recover_thin_features(labels, lab, centers, upscale)
     labels[~opaque] = -1
-    return _unify_small_regions(labels, lab, centers)
+    labels = _unify_small_regions(labels, lab, centers)
+    if keep is not None:
+        labels[keep] = first[keep]
+    return labels
 
 
 def _mix_residual(pts: np.ndarray, pts_rgb: np.ndarray, centers: np.ndarray) -> np.ndarray:
@@ -706,7 +803,63 @@ def _recover_missing(lab: np.ndarray, rgb: np.ndarray, opaque: np.ndarray, flat:
     return centers
 
 
-def _find_transitions(labels: np.ndarray, centers: np.ndarray) -> list[int]:
+def _recover_patches(lab: np.ndarray, rgb: np.ndarray, flat: np.ndarray, centers: np.ndarray,
+                     max_colors: int, upscale: float) -> np.ndarray:
+    """
+    Add palette entries for small SOLID patches of a distinct colour (the
+    whites and blue irises of a cartoon's eyes). They are flat, so
+    _recover_missing (thin features) skips them, and the clustering drops
+    them as below _MIN_CLUSTER_SHARE of the image. A patch qualifies when its
+    flat pixels are far from every palette colour and two-colour blend
+    (_PATCH_DELTA_E), uniform, and form a compact blob of at least
+    _PATCH_MIN_SOURCE_PX source pixels — not JPEG noise scattered around.
+    """
+    if len(centers) >= max_colors:
+        return centers
+    ys, xs = np.nonzero(flat)
+    if len(ys) == 0:
+        return centers
+    min_px = int(_PATCH_MIN_SOURCE_PX * upscale * upscale)
+    pts = np.ascontiguousarray(lab[ys, xs], np.float32)
+    pts_rgb = np.ascontiguousarray(rgb[ys, xs], np.float32)
+    for _ in range(4):
+        if len(centers) >= max_colors:
+            break
+        resid = np.zeros(flat.shape, np.float32)
+        resid[ys, xs] = _mix_residual(pts, pts_rgb, centers)
+        hit = (resid > _PATCH_DELTA_E).astype(np.uint8)
+        n, comp, stats, _ = cv2.connectedComponentsWithStats(hit, connectivity=8)
+        best = None
+        for c in range(1, n):
+            area = int(stats[c, cv2.CC_STAT_AREA])
+            if area < min_px:
+                continue
+            col = lab[comp == c]
+            colour = np.median(col, axis=0)
+            if np.mean(np.linalg.norm(col - colour, axis=1) <= _MISSING_CORE_DELTA_E) < 0.8:
+                continue                                   # not one uniform colour
+            if _on_colour_line(colour, centers, _PATCH_BLEND_DIST):
+                continue                                   # a blend (red fading into black), not an ink
+            if best is None or area > best[0]:
+                best = (area, colour)
+        if best is None:
+            break
+        centers = np.vstack([centers, best[1][None].astype(np.float32)])
+    return centers
+
+
+def _on_colour_line(colour: np.ndarray, centers: np.ndarray, max_dist: float) -> bool:
+    """True if `colour` lies on the CIELAB segment between two palette colours (a blend of them)."""
+    for i in range(len(centers)):
+        for j in range(i + 1, len(centers)):
+            dist, tt = _segment_distance(colour, centers[i], centers[j])
+            if 0.05 < tt < 0.95 and dist <= max_dist:
+                return True
+    return False
+
+
+def _find_transitions(labels: np.ndarray, centers: np.ndarray, upscale: float = 1.0,
+                      flat: np.ndarray | None = None) -> list[int]:
     """
     Palette entries that are thin bands (no solid body) AND either
       - lie on the colour line between two neighbouring entries (anti-alias /
@@ -717,12 +870,24 @@ def _find_transitions(labels: np.ndarray, centers: np.ndarray) -> list[int]:
     surroundings and are kept.
     """
     k3 = np.ones((3, 3), np.uint8)
+    # "Thin" in SOURCE pixels: an anti-aliased band of a 1-px line is ~upscale
+    # working pixels wide (Dumbo at 3.9x: 4-6 px), so a fixed 2 erosions miss it.
+    erode_iter = max(_THIN_ERODE_ITER, int(round(_THIN_ERODE_ITER * upscale / 2.0)))
     thin = []
     for k in range(len(centers)):
         mask = (labels == k).astype(np.uint8)
         n = int(mask.sum())
-        if n and cv2.erode(mask, k3, iterations=_THIN_ERODE_ITER).sum() < _THIN_CORE_FRAC * n:
+        if n and cv2.erode(mask, k3, iterations=erode_iter).sum() < _THIN_CORE_FRAC * n:
             thin.append(k)
+    # A colour with a solid body (a small eye white) is never a "shadow" of a
+    # larger neighbour; it can still be a blend band between two neighbours
+    # (red fading into black), which the colour-line test below catches.
+    solid = set()
+    if flat is not None:
+        for k in thin:
+            mask = labels == k
+            if np.count_nonzero(flat & mask) >= _TRANSITION_MAX_FLAT * max(1, int(mask.sum())):
+                solid.add(k)
     areas = np.bincount(labels[labels >= 0].astype(np.int64), minlength=len(centers))
     weight = np.array([1.0, _SHADOW_CHROMA_WEIGHT, _SHADOW_CHROMA_WEIGHT], np.float32)
     out = []
@@ -736,7 +901,7 @@ def _find_transitions(labels: np.ndarray, centers: np.ndarray) -> list[int]:
         counts = np.bincount(neigh, minlength=len(centers)).astype(np.float64)
         share = counts / counts.sum()
         shadow_of = [j for j in range(len(centers))
-                     if share[j] >= _NEIGHBOUR_MIN_SHARE and areas[j] > areas[k]
+                     if k not in solid and share[j] >= _NEIGHBOUR_MIN_SHARE and areas[j] > areas[k]
                      and np.linalg.norm((centers[k] - centers[j]) * weight) < _SHADOW_DELTA_E]
         if shadow_of:
             out.append(k)
@@ -747,6 +912,11 @@ def _find_transitions(labels: np.ndarray, centers: np.ndarray) -> list[int]:
                 a, b = centers[cands[ai]], centers[cands[bi]]
                 dist, t = _segment_distance(centers[k], a, b)
                 limit = max(_BETWEEN_MIN_DIST, _BETWEEN_MAX_DIST * float(np.linalg.norm(b - a)))
+                if k in solid:
+                    # A solid colour is a blend band only if it lies ON the colour
+                    # line (red fading into black: 5.9 dE off it), not merely near
+                    # it (a light-blue iris between white and black: 16-18 dE off).
+                    limit = _BETWEEN_MIN_DIST
                 if 0.05 < t < 0.95 and dist <= limit:
                     out.append(k)
                     break
@@ -806,20 +976,25 @@ def extract_palette(rgb: np.ndarray, opaque: np.ndarray | None = None,
     fit = float(np.mean(sample_dist <= _FIT_DELTA_E))
     n_flat_colors = len(centers)
     centers = _recover_missing(lab, rgb, opaque, flat, centers, max_colors)
+    n_before_patches = len(centers)
+    centers = _recover_patches(lab, rgb, flat, centers, max_colors, upscale)
+    # Solid patches were added for being compact uniform blobs: never a band.
+    protected = set(range(n_before_patches, len(centers)))
 
     # 3. label every opaque pixel; 4. dissolve transition bands (palette decisions
     #    are made on the labels WITHOUT the droplet clean-up, see _label)
-    labels = _label(lab, rgb, opaque, centers, upscale, dissolve=False)
+    labels = _label(lab, rgb, opaque, centers, upscale, dissolve=False, protected=protected)
     dissolved = 0
     for _ in range(3):
-        trans = _find_transitions(labels, centers)
+        trans = [k for k in _find_transitions(labels, centers, upscale, flat) if k not in protected]
         if not trans or len(centers) - len(trans) < 1:
             break
         keep = np.setdiff1d(np.arange(len(centers)), trans)
+        protected = {int(np.flatnonzero(keep == k)[0]) for k in protected if k in keep}
         centers = centers[keep]
-        labels = _label(lab, rgb, opaque, centers, upscale, dissolve=False)
+        labels = _label(lab, rgb, opaque, centers, upscale, dissolve=False, protected=protected)
         dissolved += len(trans)
-    labels = _label(lab, rgb, opaque, centers, upscale)    # final labels, droplets dissolved
+    labels = _label(lab, rgb, opaque, centers, upscale, protected=protected)    # final labels, droplets dissolved
 
     # Re-centre each colour on its flat pixels (true ink colour, not the halo).
     for k in range(len(centers)):
@@ -844,6 +1019,28 @@ def extract_palette(rgb: np.ndarray, opaque: np.ndarray | None = None,
         centers[near] = pure
 
     is_flat = fit >= _MIN_FIT and flat_share >= _MIN_FLAT_SHARE and len(centers) <= max_colors
+    stats = {}
+    gradients: dict = {}
+    if flat_share >= _MIN_FLAT_SHARE and len(centers) <= max_colors:
+        # Flat shapes with a smooth linear shading: flat art once each shaded
+        # region gets a gradient fill (pipeline.gradients).
+        gradients, gfit = _fit_gradients(rgb, lab, flat, labels, centers)
+        if gradients:
+            stats["gradient_fit"] = gfit
+            # Two shaded regions sharing an edge are one ramp that the colour
+            # clustering cut into bands (a full-canvas gradient): not flat art.
+            is_flat = is_flat or (gfit >= _MIN_FIT and not _gradients_touch(labels, set(gradients)))
+        if not is_flat:
+            gradients = {}
+    if not is_flat and flat_share >= _MIN_FLAT_SHARE:
+        # Smooth shadings cut into bands by the clustering: merge each ramp's
+        # bands back into one region with a linear / radial gradient
+        # (pipeline.gradient_regions). Flat art if the image is then explained.
+        res = _gradient_regions(rgb, lab, flat, opaque, labels, centers, upscale)
+        if res is not None:
+            labels, centers, areas, gradients, rstats = res
+            stats.update(rstats)
+            is_flat = True
     return Palette(
         colors_rgb=lab_to_rgb(centers.reshape(-1, 1, 3)).reshape(-1, 3),
         colors_lab=centers,
@@ -851,8 +1048,103 @@ def extract_palette(rgb: np.ndarray, opaque: np.ndarray | None = None,
         areas=areas,
         is_flat_art=bool(is_flat),
         stats={"fit": fit, "flat_share": flat_share, "dissolved": dissolved,
-               "recovered": len(centers) - n_flat_colors + dissolved},
+               "recovered": len(centers) - n_flat_colors + dissolved, **stats},
+        gradients=gradients,
     )
+
+
+_REGION_IMAGE_FIT = 0.75  # share of flat pixels the gradient-region model must explain ...
+_REGION_MIN_SHARE = 0.25  # ... with at least this share of them in gradient regions. The rest
+                          # stays banded, as the Inkscape engine would posterize it anyway (a
+                          # chrome trophy); a photo's textures neither merge nor fit.
+
+
+def _gradient_regions(rgb: np.ndarray, lab: np.ndarray, flat: np.ndarray, opaque: np.ndarray,
+                      labels: np.ndarray, centers: np.ndarray, upscale: float):
+    """
+    Merge banded shadings into gradient regions; accept the result when it
+    explains the image: flat pixels of a gradient region within
+    REGION_FIT_DE of its gradient, every other flat pixel within
+    _FIT_DELTA_E of its flat colour (the flat-art standard), for at least
+    _REGION_IMAGE_FIT of them, with gradient regions covering at least
+    _REGION_MIN_SHARE. Returns
+    (labels, centers, areas, gradients, stats) sorted largest first, or None.
+    """
+    from pipeline.gradient_regions import REGION_FIT_DE, merge_gradient_regions
+
+    res = merge_gradient_regions(rgb, lab, flat, labels, centers, upscale)
+    if res is None:
+        return None
+    labels, centers, gradients, stats = res
+    ys, xs = np.nonzero(flat & (labels >= 0))
+    if len(ys) > 300_000:
+        sel = np.random.default_rng(0).choice(len(ys), 300_000, replace=False)
+        ys, xs = ys[sel], xs[sel]
+    lk = labels[ys, xs]
+    model = centers[lk].astype(np.float64)
+    tol = np.full(len(ys), _FIT_DELTA_E)
+    for k, g in gradients.items():
+        sel = lk == k
+        if sel.any():
+            model[sel] = _rgb_f_to_lab(g.evaluate(xs[sel], ys[sel]))
+            tol[sel] = REGION_FIT_DE
+    fit = float(np.mean(np.linalg.norm(lab[ys, xs] - model, axis=1) <= tol))
+    share = float(np.mean(tol > _FIT_DELTA_E))
+    stats.update(region_fit=round(fit, 4), region_share=round(share, 4))
+    if fit < _REGION_IMAGE_FIT or share < _REGION_MIN_SHARE:
+        return None
+    # Largest first (paint order); drop colours that lost all their pixels to regions.
+    areas = np.bincount(labels[opaque].astype(np.int64), minlength=len(centers))
+    order = [int(k) for k in np.argsort(-areas, kind="stable") if areas[k] > 0]
+    remap = np.full(len(centers), -1, np.int16)
+    remap[order] = np.arange(len(order), dtype=np.int16)
+    labels = labels.copy()
+    labels[opaque] = remap[labels[opaque]]
+    gradients = {int(remap[k]): g for k, g in gradients.items()}
+    return labels, centers[order], areas[order], gradients, stats
+
+
+_GRADIENT_TOUCH_PX = 20   # shared edge (px) that makes two shaded regions one cut ramp
+
+
+def _gradients_touch(labels: np.ndarray, keys: set) -> bool:
+    """True if two different gradient-filled colours share an edge of >= _GRADIENT_TOUCH_PX."""
+    if len(keys) < 2:
+        return False
+    sel = np.array(sorted(keys))
+    for a, b in ((labels[:, :-1], labels[:, 1:]), (labels[:-1, :], labels[1:, :])):
+        m = (a != b) & np.isin(a, sel) & np.isin(b, sel)
+        if not m.any():
+            continue
+        lo, hi = np.minimum(a[m], b[m]).astype(np.int64), np.maximum(a[m], b[m]).astype(np.int64)
+        if np.bincount(lo * 1024 + hi).max() >= _GRADIENT_TOUCH_PX:
+            return True
+    return False
+
+
+def _fit_gradients(rgb: np.ndarray, lab: np.ndarray, flat: np.ndarray, labels: np.ndarray,
+                   centers: np.ndarray) -> tuple[dict, float]:
+    """
+    Gradient fill per shaded colour region, and the image fit with them: the
+    area-weighted share of core pixels explained by their region's model
+    (gradient where one was accepted, flat colour elsewhere).
+    """
+    from pipeline.gradients import fit_gradient
+
+    gradients, num, den = {}, 0.0, 0.0
+    for k in range(len(centers)):
+        region = labels == k
+        if not region.any():
+            continue
+        g, fit_g, fit_f = fit_gradient(rgb, lab, region, flat, centers[k])
+        if g is None and fit_f == 0.0:
+            continue                       # too small to judge
+        area = float(region.sum())
+        num += area * (fit_g if g is not None else fit_f)
+        den += area
+        if g is not None:
+            gradients[k] = g
+    return gradients, (num / den if den else 0.0)
 
 
 def assign_labels(rgb: np.ndarray, opaque: np.ndarray, colors_lab: np.ndarray,
@@ -877,20 +1169,42 @@ def unify_text_colours(labels: np.ndarray, colors_lab: np.ndarray, boxes,
     it. Boxes are (x, y, w, h); `offset`/`scale` map them into this label map
     (label px = (box px - offset) / scale) for high-resolution crops.
 
-    Only the word's own pixels are recoloured. A patch of another colour is
-    part of the word when it lies inside the box AND touches the background
-    (a letter, or part of one, printed in the other shade). It is not when it
+    Only the word's own pixels are recoloured, and only colours close to the
+    INK ITSELF (within _UNIFY_DELTA_E) count as that ink: similarity groups are
+    transitive, and a gradient highlight is a chain of small steps that links
+    the background red to the white of the letters through its bands.
+
+    A colour that covers more than _UNIFY_GRAPHIC_SHARE of the image outside
+    every word box is a graphic's colour and is never repainted.
+
+    A patch of such a colour is part of the word when it lies inside the box,
+    touches the background (a letter, or part of one, printed in the other
+    shade) and borders almost only background and ink. It is not when it
     continues outside the box (a graphic the word overlaps, e.g. a figure
-    behind the lettering) or is enclosed by the ink (a letter's counter that
-    shows that graphic through it): those keep their colour.
+    behind the lettering), is enclosed by the ink (a letter's counter that
+    shows that graphic through it) or borders other colours (a band of a
+    highlight or a shading): those keep their colour.
     """
-    groups = _similar_groups(np.asarray(colors_lab, np.float32), _UNIFY_DELTA_E)
+    centers = np.asarray(colors_lab, np.float32)
+    groups = _similar_groups(centers, _UNIFY_DELTA_E)
     if not groups or not boxes:
         return labels
     out = labels.copy()
     h, w = out.shape
     ox, oy = offset
     sx, sy = scale
+    # Graphic colours: a colour covering a large area OUTSIDE every word box is
+    # a picture's colour (the light-green player), and its patches inside a
+    # word are that picture showing through a letter (an open 's' counter),
+    # never a letter printed in another shade (JPEG olive appears only in text).
+    in_box = np.zeros((h, w), bool)
+    for bx, by, bw, bh in boxes:
+        x0, y0 = max(0, int(np.floor((bx - ox) / sx))), max(0, int(np.floor((by - oy) / sy)))
+        x1, y1 = min(w, int(np.ceil((bx + bw - ox) / sx))), min(h, int(np.ceil((by + bh - oy) / sy)))
+        in_box[y0:y1, x0:x1] = True
+    outside = out[~in_box]
+    outside_area = np.bincount(outside[outside >= 0].astype(np.int64), minlength=len(centers))
+    graphic = outside_area >= _UNIFY_GRAPHIC_SHARE * out.size
     for bx, by, bw, bh in boxes:
         x0, y0 = int(np.floor((bx - ox) / sx)), int(np.floor((by - oy) / sy))
         x1, y1 = int(np.ceil((bx + bw - ox) / sx)), int(np.ceil((by + bh - oy) / sy))
@@ -911,8 +1225,10 @@ def unify_text_colours(labels: np.ndarray, colors_lab: np.ndarray, boxes,
             if not any(counts):
                 continue
             ink = cand[int(np.argmax(counts))]
+            same_ink = {k for k in cand if np.linalg.norm(centers[k] - centers[ink]) < _UNIFY_DELTA_E}
+            word_colours = np.array(sorted(same_ink | {bg}))
             for k, cnt in zip(cand, counts):
-                if k == ink or cnt == 0:
+                if k == ink or cnt == 0 or k not in same_ink or graphic[k]:
                     continue
                 _, comp, stats, _ = cv2.connectedComponentsWithStats((out == k).astype(np.uint8), connectivity=8)
                 comp_sub = comp[y0:y1, x0:x1]
@@ -924,9 +1240,13 @@ def unify_text_colours(labels: np.ndarray, colors_lab: np.ndarray, boxes,
                     win = comp[wy0:cy + ch + 1, wx0:cx + cw + 1] == c
                     ring = cv2.dilate(win.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & ~win
                     around = out[wy0:cy + ch + 1, wx0:cx + cw + 1][ring]
-                    if len(around) and np.count_nonzero(around == bg) >= _UNIFY_MIN_BG_TOUCH * len(around):
+                    if (len(around)
+                            and np.count_nonzero(around == bg) >= _UNIFY_MIN_BG_TOUCH * len(around)
+                            and np.count_nonzero(np.isin(around, word_colours))
+                            >= _UNIFY_MIN_LETTER_BORDER * len(around)):
                         sub[comp_sub == c] = ink
-                    # else: enclosed by the ink — a counter showing what is behind the word
+                    # else: enclosed by the ink (a counter showing what is behind the
+                    # word) or bordered by other colours (a highlight band)
     return out
 
 

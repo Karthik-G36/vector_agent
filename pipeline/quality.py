@@ -79,6 +79,10 @@ class QualityReport:
             parts.append(f"vs source dE {m['source_delta_e']:.2f}")
         if "wobble_p95" in m:
             parts.append(f"wobble {m['wobble_p95']:.3f}px")
+        if "edge_fringe_pct" in m:
+            parts.append(f"edge fringe {m['edge_fringe_pct']:.1f}%")
+        if "inner_fringe_pct" in m:
+            parts.append(f"inner fringe {m['inner_fringe_pct']:.1f}%")
         return ", ".join(parts)
 
     def as_dict(self) -> dict:
@@ -304,16 +308,142 @@ def _source_fidelity(rgba: np.ndarray, source_rgb: np.ndarray, opaque: np.ndarra
     metrics["source_bad_pct"] = round(float((d > 25).mean() * 100), 3)
 
 
+FRINGE_BAND_PX = 1.5        # outer edge band (working px) on both sides of the alpha boundary
+FRINGE_MIN_ALPHA = 64       # rendered pixels fainter than this are too faint to judge
+FRINGE_BAD_DELTA_E = 20.0   # an edge pixel this far off the colour inside it is a visible fringe
+
+
+def edge_fringe(rgba: np.ndarray, source_rgb: np.ndarray, opaque: np.ndarray, source_px: float = 1.0) -> dict:
+    """
+    Colour fringe along the edge against a TRANSPARENT background: a lower
+    layer peeking out past the top one, or blend colours (shape colour mixed
+    with the white a transparent image was flattened onto) traced as a ring.
+
+    Every rendered pixel with real coverage in a thin band around the source
+    alpha boundary is compared (its un-premultiplied colour) with the source
+    colour of the nearest pixel ~1 source px INSIDE the shape — the colour the
+    edge should have. edge_fringe_de = mean CIELAB dE over the band,
+    edge_fringe_pct = share of band pixels off by more than FRINGE_BAD_DELTA_E.
+    Returns {} when the source has no transparency.
+    """
+    if opaque.all() or not opaque.any() or source_rgb.shape[:2] != rgba.shape[:2]:
+        return {}
+    from scipy.ndimage import distance_transform_edt
+    from pipeline.palette import rgb_to_lab
+
+    d_in = cv2.distanceTransform(opaque.astype(np.uint8), cv2.DIST_L2, 5)
+    d_out = cv2.distanceTransform((~opaque).astype(np.uint8), cv2.DIST_L2, 5)
+    core = d_in >= max(2.0, source_px)
+    if not core.any():
+        return {}
+    band = (((opaque & (d_in <= FRINGE_BAND_PX)) | (~opaque & (d_out <= FRINGE_BAND_PX)))
+            & (rgba[:, :, 3] >= FRINGE_MIN_ALPHA))
+    if not band.any():
+        return {}
+    _, (iy, ix) = distance_transform_edt(~core, return_indices=True)
+    ys, xs = np.nonzero(band)
+    ref = np.ascontiguousarray(source_rgb[iy[ys, xs], ix[ys, xs], :3])
+    got_lab = rgb_to_lab(np.ascontiguousarray(rgba[ys, xs, :3])[None]).reshape(-1, 3)
+    d = np.linalg.norm(got_lab - rgb_to_lab(ref[None]).reshape(-1, 3), axis=1)
+    # An opaque source pixel that itself differs from the colour inside (the
+    # anti-aliased rim of tiny text, a hairline outline) is matched, not a fringe.
+    own = np.linalg.norm(got_lab - rgb_to_lab(np.ascontiguousarray(source_rgb[ys, xs, :3])[None]).reshape(-1, 3),
+                         axis=1)
+    bad = (d > FRINGE_BAD_DELTA_E) & ~(opaque[ys, xs] & (own <= FRINGE_BAD_DELTA_E))
+    return {"edge_fringe_de": round(float(d.mean()), 3),
+            "edge_fringe_pct": round(float(bad.mean() * 100), 3)}
+
+
+def inner_fringe(rgba: np.ndarray, labels: np.ndarray, colors_lab: np.ndarray) -> dict:
+    """
+    Fringe on edges BETWEEN two colours: an anti-aliased pixel there must be
+    a blend of the two side colours; a third colour (a layer between them in
+    the stack bleeding through) is a visible line. inner_fringe_pct = share of
+    pixels on either side of an internal edge more than FRINGE_BAD_DELTA_E
+    from the blend of the two colours.
+    """
+    from pipeline.palette import _blend_fit, lab_to_rgb, rgb_to_lab
+
+    h, w = labels.shape
+    cols = lab_to_rgb(np.asarray(colors_lab, np.float32).reshape(-1, 1, 3)).reshape(-1, 3).astype(np.float64)
+    res_all = []
+    for dy, dx in ((0, 1), (1, 0)):
+        a, b = labels[:h - dy, :w - dx], labels[dy:, dx:]
+        ys, xs = np.nonzero((a != b) & (a >= 0) & (b >= 0))
+        if not len(ys):
+            continue
+        ka, kb = a[ys, xs].astype(np.int64), b[ys, xs].astype(np.int64)
+        pair = ka * len(cols) + kb
+        for oy, ox in ((0, 0), (dy, dx)):
+            px = rgba[ys + oy, xs + ox]
+            seen = px[:, 3] >= FRINGE_MIN_ALPHA
+            for code in np.unique(pair):
+                sel = (pair == code) & seen
+                if not sel.any():
+                    continue
+                p, q = divmod(int(code), len(cols))
+                rgb = px[sel, :3]
+                lab = rgb_to_lab(np.ascontiguousarray(rgb)[None]).reshape(-1, 3)
+                res_all.append(_blend_fit(lab, rgb.astype(np.float64), cols[p], cols[q], 0.0, 1.0)[1])
+    if not res_all:
+        return {}
+    res = np.concatenate(res_all)
+    return {"inner_fringe_pct": round(float((res > FRINGE_BAD_DELTA_E).mean() * 100), 3)}
+
+
+def measure_edge_fringe(svg_path: str, source_png: str, source_px: float = 1.0) -> dict:
+    """edge_fringe for any SVG (e.g. the Inkscape engine) against its RGBA source image."""
+    with Image.open(source_png) as im:
+        src = np.asarray(im.convert("RGBA"))
+    h, w = src.shape[:2]
+    return edge_fringe(render_svg(svg_path, w, h), src[:, :, :3], src[:, :, 3] >= ALPHA_THRESHOLD, source_px)
+
+
+GRADIENT_MATCH_DE = 8.0    # a rendered pixel this close to what its target region paints there is right
+
+
+def _match_gradient_targets(render: np.ndarray, rgba: np.ndarray, target: np.ndarray,
+                            colors_lab: np.ndarray, gradients: dict) -> np.ndarray:
+    """
+    With gradient fills, "nearest palette colour" is the wrong reading of a
+    rendered pixel: a gradient sweeps through the colours of other regions
+    (and gradient regions add near-duplicate mean colours). A pixel is
+    assigned its target label when its colour is within GRADIENT_MATCH_DE of
+    what that region paints there: the gradient's colour at that point, or
+    the flat colour.
+    """
+    from pipeline.palette import _rgb_f_to_lab, rgb_to_lab
+
+    ys, xs = np.nonzero((render != target) & (target >= 0) & (rgba[:, :, 3] >= ALPHA_THRESHOLD))
+    if not len(ys):
+        return render
+    tk = target[ys, xs]
+    expect = np.asarray(colors_lab, np.float64)[tk]
+    for k, g in gradients.items():
+        sel = tk == k
+        if sel.any():
+            expect[sel] = _rgb_f_to_lab(g.evaluate(xs[sel], ys[sel]))
+    got = rgb_to_lab(np.ascontiguousarray(rgba[ys, xs, :3])[None]).reshape(-1, 3)
+    ok = np.linalg.norm(got - expect, axis=1) <= GRADIENT_MATCH_DE
+    out = render.copy()
+    out[ys[ok], xs[ok]] = tk[ok]
+    return out
+
+
 def evaluate(svg_path: str, target_labels: np.ndarray, colors_lab: np.ndarray, *,
              source_rgb: np.ndarray | None = None, text_boxes=None,
-             render_png: str | None = None, source_px: float = 1.0) -> QualityReport:
+             render_png: str | None = None, source_px: float = 1.0,
+             gradients: dict | None = None) -> QualityReport:
     """
     Render svg_path at the label map's size and compare (see module docstring).
     source_px: working pixels per source pixel (wobble is reported in source px).
+    gradients: colour index -> gradient fill (see _match_gradient_targets).
     """
     h, w = target_labels.shape
     rgba = render_svg(svg_path, w, h, render_png)
     render = labels_from_render(rgba, colors_lab)
+    if gradients:
+        render = _match_gradient_targets(render, rgba, target_labels, colors_lab, gradients)
 
     metrics: dict = {}
     issues: list[Issue] = []
@@ -331,6 +461,8 @@ def evaluate(svg_path: str, target_labels: np.ndarray, colors_lab: np.ndarray, *
     if source_rgb is not None:
         _text_checks(text_boxes, source_rgb, rgba, issues, metrics)
         _source_fidelity(rgba, source_rgb, target_labels >= 0, metrics)
+        metrics.update(edge_fringe(rgba, source_rgb, target_labels >= 0, source_px))
+    metrics.update(inner_fringe(rgba, target_labels, colors_lab))
     metrics.update(svg_complexity(svg_path))
     from pipeline.geometry_metrics import outline_wobble
     metrics.update(outline_wobble(Path(svg_path).read_text(encoding="utf-8"), source_px))

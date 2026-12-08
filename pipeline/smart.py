@@ -205,6 +205,17 @@ def _crop_labels(rgba: np.ndarray, inp: SmartInput, r: DetailRegion) -> _Crop:
     labels = assign_labels(rgb, opaque, inp.palette.colors_lab, up)
     labels = refine_labels(labels, up)
     sx, sy = (x1 - x0) / nw, (y1 - y0) / nh
+    if inp.palette.gradients:
+        # Gradient regions are shapes found on the whole image, not colours a
+        # crop can re-derive (nearest colour would band them again): inside
+        # them, and wherever the crop picked a gradient region's mean colour,
+        # take the global label map.
+        keys = np.array(sorted(inp.palette.gradients))
+        gy = np.clip(((np.arange(nh) + 0.5) * sy + y0).astype(int), 0, h - 1)
+        gx = np.clip(((np.arange(nw) + 0.5) * sx + x0).astype(int), 0, w - 1)
+        gl = inp.palette.labels[np.ix_(gy, gx)]
+        use = np.isin(gl, keys) | np.isin(labels, keys)
+        labels[use] = gl[use]
     if inp.text_boxes:
         labels = unify_text_colours(labels, inp.palette.colors_lab, [b.bbox for b in inp.text_boxes],
                                     offset=(x0, y0), scale=(sx, sy))
@@ -218,6 +229,43 @@ def _paths_xml(groups, prefix: str | None) -> list[str]:
         t_attr = f' transform="{chain}"' if chain else ""
         out.append(f'<path{t_attr} d="{" ".join(ds)}"/>')
     return out
+
+
+PULL_BACK_PX = 2.0          # + 1 source px: how far a layer stays back from an edge it does not own
+
+
+def layer_mask(labels: np.ndarray, i: int, px_scale: float = 1.0) -> np.ndarray:
+    """
+    Stacked mask of colour i: its own pixels plus the colours painted above it,
+    so neighbouring colours overlap and never leave a seam — but NOT up to an
+    edge that a higher colour owns against what lies UNDER layer i (a lower
+    colour or the transparent background, labels < i). Such an edge must be
+    drawn by its owner alone: a layer that also reached it would show its
+    separately fitted copy of the edge peeking out, and even a perfectly
+    coincident copy bleeds through the anti-aliased edge pixels (a yellow line
+    along a black outline on a transparent background, an orange line between
+    a white box and the red under it).
+
+    A higher-colour pixel is dropped from layer i when it lies within
+    PULL_BACK_PX + 1 source px of the area under layer i AND closer to that
+    area than to colour i's own pixels; in a thin top stroke layer i thus still
+    reaches under the half next to its own area. The colour under the edge is
+    painted by its own (lower) layer, which keeps the pixels next to it.
+    """
+    stacked = labels >= i
+    under = labels < i
+    higher = labels > i
+    if not under.any() or not higher.any():
+        return stacked
+    pull = PULL_BACK_PX + px_scale
+    d_under = cv2.distanceTransform((~under).astype(np.uint8), cv2.DIST_L2, 5)
+    near = higher & (d_under <= pull)
+    if not near.any():
+        return stacked
+    own = labels == i
+    d_own = (cv2.distanceTransform((~own).astype(np.uint8), cv2.DIST_L2, 5) if own.any()
+             else np.full(labels.shape, np.inf, np.float32))
+    return stacked & ~(near & (d_own > d_under))
 
 
 def _trace_mask(mask: np.ndarray, turdsize: int, corner_tol: float, prefix: str | None, *,
@@ -278,16 +326,16 @@ def trace(inp: SmartInput, svg_path: str, details: list[DetailRegion]) -> dict:
         if i == 0 and not inp.transparent:
             parts.append(f'<path d="M0,0 H{w} V{h} H0 Z"/>')   # painted as the background rect
         else:
-            mask = (labels >= i) & ~cut
+            mask = layer_mask(labels, i, inp.upscale) & ~cut
             p, s = _trace_mask(mask, POTRACE_TURDSIZE, corner_tol, None, px_scale=inp.upscale)
             parts += p
             stats["primitives"] += s["primitives"]
             for k, v in s["kinds"].items():
                 stats["kinds"][k] = stats["kinds"].get(k, 0) + v
         for c in crops:
-            cmask = c.labels >= i
             if i == 0 and not inp.transparent:
                 continue
+            cmask = layer_mask(c.labels, i, inp.upscale / c.sx)
             if not cmask.any():
                 continue
             prefix = f"translate({c.x0},{c.y0}) scale({c.sx:.6g},{c.sy:.6g})"
@@ -307,10 +355,12 @@ def trace(inp: SmartInput, svg_path: str, details: list[DetailRegion]) -> dict:
         segments.append({
             "traced_svg": f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}">{"".join(parts)}</svg>',
             "color": tuple(int(v) for v in colour),
+            "gradient": inp.palette.gradients.get(i),
         })
     if not segments:
         raise RuntimeError("smart engine: nothing to trace")
-    compose_svg(segments, svg_path, width=w, height=h, background_rect=not inp.transparent, quiet=True)
+    compose_svg(segments, svg_path, width=w, height=h, background_rect=not inp.transparent, quiet=True,
+                merge_tolerance=0)
     return stats
 
 
@@ -341,7 +391,7 @@ def run(inp: SmartInput, svg_path: str, *, verify: bool = True, max_rounds: int 
             stats = trace(inp, candidate, details)
             rep = quality.evaluate(candidate, stats["target"], inp.palette.colors_lab,
                                    source_rgb=source_rgb, text_boxes=inp.text_boxes, render_png=render_png,
-                                   source_px=inp.upscale)
+                                   source_px=inp.upscale, gradients=inp.palette.gradients)
             label = "initial" if rnd == 0 else f"repair {rnd}"
             print(f"      [{label}] {rep.summary()} | {stats['primitives']} primitives, "
                   f"{len(details)} detail regions")

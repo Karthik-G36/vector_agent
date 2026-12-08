@@ -197,6 +197,7 @@ def run_pipeline(img_path: Path, out_dir: Path, cfg: PipelineConfig) -> dict:
     # ── 5. Trace ──────────────────────────────────────────────────────────────
     svg_path = out_dir / f"{stem}.svg"
     report = None
+    fringe: dict = {}
     rounds: list = []
     details: list = []
     flat_png: Path | None = out_dir / f"{stem}_flat.png" if palette.is_flat_art else None
@@ -258,10 +259,17 @@ def run_pipeline(img_path: Path, out_dir: Path, cfg: PipelineConfig) -> dict:
             with Image.open(source_png) as im:
                 source_rgb = np.asarray(im.convert("RGB"))
             report = quality.evaluate(str(svg_path), palette.labels, palette.colors_lab,
-                                      source_rgb=source_rgb, text_boxes=text_boxes, source_px=work_w / orig_w)
+                                      source_rgb=source_rgb, text_boxes=text_boxes, source_px=work_w / orig_w,
+                                      gradients=palette.gradients)
             print(f"      Quality: {report.summary()}")
             if report.repairable():
                 print("      (the smart engine repairs such issues automatically: --engine smart)")
+        elif cfg.verify and transparent:
+            from pipeline import quality
+            fringe = quality.measure_edge_fringe(str(svg_path), str(source_png), work_w / orig_w)
+            if fringe:
+                print(f"      Edge fringe: {fringe['edge_fringe_pct']:.1f}% of edge pixels off-colour "
+                      f"(mean dE {fringe['edge_fringe_de']:.1f})")
 
     # ── 6. Finish ─────────────────────────────────────────────────────────────
     before, after = minify_svg(str(svg_path))
@@ -293,6 +301,8 @@ def run_pipeline(img_path: Path, out_dir: Path, cfg: PipelineConfig) -> dict:
         "rounds": rounds,
         "quality": report.as_dict() if report else None,
     }
+    if fringe:
+        report_data["edge_fringe"] = fringe
     report_path.write_text(json.dumps(report_data, indent=2), encoding="utf-8")
     if report:
         print(f"\n      Final quality: {report.summary()}")

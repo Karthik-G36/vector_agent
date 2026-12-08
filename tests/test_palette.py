@@ -49,12 +49,25 @@ class PaletteTests(unittest.TestCase):
         dark = int(np.argmin(pal.colors_rgb.sum(1)))
         self.assertTrue(all((labels[:, x] == dark).any() for x in range(30, 770, 20)))
 
-    def test_gradient_is_not_flat_art(self):
+    def test_full_canvas_ramp_is_one_gradient_not_bands(self):
+        """
+        A full-canvas colour ramp must never be posterized into flat bands: it
+        is either left to the continuous-tone path or represented exactly, as
+        ONE gradient region (pipeline.gradient_regions merges the bands the
+        colour clustering cut it into).
+        """
         g = np.zeros((300, 600, 3), np.uint8)
         g[:, :, 0] = np.linspace(30, 230, 600)[None, :]
         g[:, :, 1] = 60
         g[:, :, 2] = np.linspace(200, 40, 600)[None, :]
-        self.assertFalse(extract_palette(g).is_flat_art)
+        pal = extract_palette(g)
+        if pal.is_flat_art:
+            self.assertEqual(len(pal.gradients), 1)
+            (k, grad), = pal.gradients.items()
+            self.assertGreater(np.mean(pal.labels == k), 0.98)
+            ys, xs = np.nonzero(pal.labels == k)
+            err = np.abs(grad.evaluate(xs, ys) - g[ys, xs]).max(axis=1)
+            self.assertLess(np.percentile(err, 95), 6)
 
     def test_close_inks_stay_separate(self):
         def draw(d, s):
@@ -183,12 +196,76 @@ class PaletteTests(unittest.TestCase):
         labels = np.zeros((120, 200), np.int16)
         labels[40:80, 10:120] = 1                      # the word, dark green
         labels[0:120, 130:160] = 2                     # a figure crossing the box, light green
-        labels[40:80, 170:185] = 2                     # one light letter inside the box
         labels[50:70, 30:50] = 2                       # a counter in the word showing the figure
         out = unify_text_colours(labels, colors_lab, [(5, 38, 190, 44)])
         self.assertTrue((out[0:120, 130:160] == 2).all())
-        self.assertTrue((out[40:80, 170:185] == 1).all())
         self.assertTrue((out[50:70, 30:50] == 2).all())
+        # A light letter in a shade that exists only in the text is still unified
+        # (when the shade is also a large graphic's colour it is kept: two-tone).
+        word = np.zeros((120, 200), np.int16)
+        word[40:80, 10:120] = 1
+        word[40:80, 170:185] = 2
+        out = unify_text_colours(word, colors_lab, [(5, 38, 190, 44)])
+        self.assertTrue((out[40:80, 170:185] == 1).all())
+
+    def test_unify_text_colours_keeps_a_graphic_seen_through_an_open_letter(self):
+        """
+        A light-green figure behind a dark-green word, seen through the open
+        lower counter of an 's': cut off from the figure by the stroke, inside
+        the box, touching the white background. It is the figure's colour (large
+        outside the word), so it keeps it (it was painted dark green).
+        """
+        colors_lab = rgb_to_lab(np.array([[[255, 255, 255]], [[0, 147, 84]], [[144, 200, 167]]],
+                                         np.uint8)).reshape(-1, 3)
+        labels = np.zeros((200, 300), np.int16)
+        labels[0:200, 200:260] = 2                     # the figure, mostly outside the word box
+        labels[60:120, 150:230] = 1                    # the letter's stroke over the figure
+        labels[95:110, 160:200] = 2                    # figure seen through the open counter
+        labels[95:110, 150:160] = 0                    # ... open to the left (white background)
+        out = unify_text_colours(labels, colors_lab, [(140, 55, 100, 70)])
+        self.assertTrue((out[95:110, 160:200] == 2).all())
+
+    def test_unify_text_colours_leaves_a_highlight_ramp_alone(self):
+        """
+        White letters on a red tile whose corner has a glossy highlight: bands
+        stepping from red to pale pink. Each band is within the similarity
+        threshold of the next, so the group chains red to white; the word box
+        covers the whole tile. The bands are not the letters' ink and must keep
+        their colours (the corner turned white).
+        """
+        ramp = [(226, 8, 19), (255, 255, 255), (219, 57, 37), (235, 95, 65), (239, 124, 92),
+                (242, 150, 119), (246, 176, 150)]
+        colors_lab = rgb_to_lab(np.array(ramp, np.uint8)[:, None, :]).reshape(-1, 3)
+        labels = np.zeros((120, 240), np.int16)              # the red tile
+        labels[30:90, 20:40] = 1                             # white letters
+        labels[30:90, 60:80] = 1
+        yy, xx = np.mgrid[:120, :240]
+        diag = (xx - 140) + (60 - yy)                        # distance into the top-right corner
+        for k, lo in zip(range(2, 7), range(0, 100, 20)):
+            labels[(diag >= lo) & (diag < lo + 20) & (yy >= 5) & (xx <= 234)] = k
+        before = labels.copy()
+        out = unify_text_colours(labels, colors_lab, [(0, 0, 240, 120)])
+        np.testing.assert_array_equal(out, before)
+
+    def test_small_eye_colours_survive(self):
+        """
+        A cartoon eye at low resolution: a white patch with a light-blue iris
+        and a black pupil inside a grey head. Both small solid colours keep
+        their own palette entries (they were dropped as below the cluster
+        share, or dissolved as halo / ringing of the black outline).
+        """
+        def draw(d, s):
+            d.rectangle([0, 0, 400 * s, 300 * s], fill=(217, 217, 217))
+            for cx in (150, 250):
+                d.ellipse([(cx - 14) * s, 120 * s, (cx + 14) * s, 170 * s], fill=(255, 255, 255),
+                          outline=(20, 20, 20), width=2 * s)
+                d.ellipse([(cx - 8) * s, 136 * s, (cx + 8) * s, 160 * s], fill=(180, 220, 240))
+                d.ellipse([(cx - 3) * s, 143 * s, (cx + 3) * s, 153 * s], fill=(20, 20, 20))
+        img = np.asarray(antialiased(draw, (400, 300), (217, 217, 217, 255)).convert("RGB"))
+        pal = extract_palette(img)
+        rgb = [tuple(int(v) for v in c) for c in pal.colors_rgb]
+        self.assertTrue(any(min(c) > 240 for c in rgb), rgb)                       # white
+        self.assertTrue(any(c[2] - c[0] > 40 for c in rgb), rgb)                    # light blue
 
     def test_assign_labels_with_fixed_palette(self):
         def draw(d, s):
